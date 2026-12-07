@@ -344,11 +344,13 @@ class TaskService:
                     store=ContentStore(self.root/'content-v2');mid=store.put_files(files);store.materialize(mid,source)
                 else:atomic_snapshot(source, files, include_ignored=role=='research')
                 context = TaskContext(root / "contract", source, spec.get("config", {}), spec["target"], scope)
-                from aka.light.execution.package import encode_files
+                from aka.light.execution.package import encode_files, with_bench
                 plan = (EvaluationPlan("command", {**_research, "files": encode_files(files)})
                         if _research is not None else adapter.prepare(context))
                 if not isinstance(plan, EvaluationPlan):
                     raise TypeError("Adapter.prepare must return EvaluationPlan")
+                if plan.kind == "command":
+                    plan = replace(plan, request=with_bench(plan.request))
                 if use_content and plan.kind=='command':
                     from aka.light.execution.remote_cache import Store as ContentStore
                     from aka.light.execution.package import decode_files

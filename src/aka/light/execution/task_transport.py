@@ -57,6 +57,16 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
         else:
             declared_files = decode_files(request["files"])
             materialize(workspace, declared_files)
+        environment = dict(request.get("environment", {}))
+        if "runtime_files" in request:
+            runtime = decode_files(request["runtime_files"])
+            if target["backend"] == "remote":
+                declared_files.update(runtime)
+            else:
+                materialize(workspace, runtime)
+            defaults = os.environ if target["backend"] == "local" else target.get("config", {}).get("environment", {})
+            path = environment.get("PYTHONPATH", defaults.get("PYTHONPATH", ""))
+            environment["PYTHONPATH"] = ":".join(filter(None, (request["runtime_path"], path)))
         factory = TaskExecutor
         if target["backend"] == "remote":
             from .remote import Executor
@@ -78,7 +88,7 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
         result = executor.reconcile_unrecorded() if recover_unrecorded else None
         if result is None:
             result = executor.run(CommandSpec(workspace=workspace, command=tuple(request["argv"]),
-                timeout=target.get("timeout_s", 600), environment=request.get("environment", {}),
+                timeout=target.get("timeout_s", 600), environment=environment,
                 hardware=target.get("gpu", ""), outputs=tuple(request.get("outputs", []))))
         if "receipt" in result.details:
             return ExecutionReceipt(**result.details["receipt"])

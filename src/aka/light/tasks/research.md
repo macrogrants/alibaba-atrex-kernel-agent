@@ -19,4 +19,6 @@ Run these commands with `{python} -m aka` from the candidate workspace.
 - `task invoke measure` runs full acceptance on the committed candidate. Use `task invoke measure --evaluation-id ID` to recover an existing evaluation.
 - `task invoke submit-candidate --evaluation-id ID` publishes the candidate from a passing full acceptance evaluation.
 
+For CUDA Graph timing in GPU experiments, use `from aka.bench import measure` and `measure(fn, args).median_us`. Match the contract's warmup, repeat and calls_per_graph. Resolve the current CUDA stream inside fn on each launch. Check replay correctness against the contract.
+
 Keep research notes in scratch/. After publishing, continue optimizing in the same workspace. The parent decides which candidate to adopt.

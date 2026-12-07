@@ -226,6 +226,30 @@ its object implements the existing Executor protocol. `on_job` checkpoints a
 remote identity before waiting. JobResult can carry the raw ExecutionReceipt at
 `details['receipt']`; otherwise stdout/stderr/exit_code are normalized by the host.
 
+### CUDA Graph timing
+
+Command contracts, `aka case` and `aka execution` can call the same helper on
+Linux NVIDIA GPUs with PyTorch supporting `CUDAGraph(keep_graph=True)` and
+`raw_cuda_graph()`. AKA ships the helper with the command. Preserve the
+provided `PYTHONPATH` when adding dependencies in a shell wrapper.
+
+```python
+from aka.bench import measure
+
+result = measure(fn, args, warmup=10, repeat=100, calls_per_graph=1)
+print(result.median_us, result.mean_us, result.samples_us)
+```
+
+For each selected input, `measure` runs `fn(*args)` eagerly `warmup` times,
+captures `calls_per_graph` calls, warms up with two replays, then times
+`repeat` replays with CUDA events. Each sample is the replay time divided
+by the number of calls, in microseconds. Reuse the same argument storage
+throughout. Use `functools.partial` for keyword arguments.
+
+Get the current CUDA stream inside each launch wrapper. An empty capture
+raises `RuntimeError`. The contract still checks numerical correctness,
+including replay with changed input values where applicable.
+
 ## Existing Kubernetes Pods
 
 Install the `atrex-aka-light` wheel or run `python -m pip install .` in the source checkout. The optional Agate adapter also requires a compatible gateway SDK from your gateway operator. The host
