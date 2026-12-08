@@ -1,4 +1,4 @@
-"""CUDA Graph timing for task scripts. Only the GPU process needs PyTorch."""
+"""GPU graph timing for task scripts. Only the GPU process needs PyTorch."""
 from __future__ import annotations
 
 import ctypes
@@ -20,14 +20,17 @@ class MeasureResult:
 
 
 def _check_graph(graph) -> None:
+    import torch
+
     # Empty replays can have perfectly plausible event times for small kernels.
+    if torch.version.hip:
+        get_nodes = ctypes.CDLL("libamdhip64.so").hipGraphGetNodes
+    else:
+        get_nodes = ctypes.CDLL("libcuda.so.1").cuGraphGetNodes
     count = ctypes.c_size_t()
-    driver = ctypes.CDLL("libcuda.so.1")
-    status = driver.cuGraphGetNodes(
-        ctypes.c_void_p(graph.raw_cuda_graph()), None, ctypes.byref(count)
-    )
+    status = get_nodes(ctypes.c_void_p(graph.raw_cuda_graph()), None, ctypes.byref(count))
     if status:
-        raise RuntimeError(f"cuGraphGetNodes failed with CUDA error {status}")
+        raise RuntimeError(f"{get_nodes.__name__} failed with error {status}")
     if not count.value:
         raise RuntimeError(
             "Empty CUDA graph. Get the current CUDA stream inside fn on every launch."

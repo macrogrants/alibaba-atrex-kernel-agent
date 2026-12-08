@@ -7,7 +7,7 @@ import shlex
 import sys
 
 from .content import document
-from .continuation import continuation_prompt
+from .continuation import continuation_prompt, objective_prompt
 from .service import TaskService, exclusive
 
 
@@ -30,12 +30,39 @@ def stopped_for_budget(store, task_id):
     return stop.get("state") == "finished" and stop.get("reason") == BUDGET_EXHAUSTED
 
 
+def implementation_prompt(policy):
+    lines = []
+    if policy.get("framework"):
+        lines.append(f"Implement the kernel in {policy['framework']}.")
+    if policy.get("self_authored"):
+        lines.append("Write the computational logic yourself.")
+    for module in policy.get("forbidden_imports", []):
+        lines.append(f"Exclude imports of `{module}` and its submodules.")
+    for pattern in policy.get("forbidden_patterns", []):
+        lines.append(f"Exclude source matching the regular expression `{pattern}`.")
+    return "\n".join(lines)
+
+
+def delivery_prompt(delivery):
+    if isinstance(delivery, str):
+        return delivery
+    if isinstance(delivery, dict):
+        lines = [f"- **{key}** {value if isinstance(value, str) else document(value)}"
+                 for key, value in delivery.items()]
+        return "Deliverables\n" + "\n".join(lines) if lines else ""
+    return document(delivery)
+
+
 def prompt(service, task_id, spec, goal):
-    policy = spec.get("config", {}).get("implementation", {})
+    sections = [
+        spec["instructions"],
+        objective_prompt(goal, service.directory(task_id) / "contract"),
+        spec.get("notes", ""),
+        implementation_prompt(spec.get("config", {}).get("implementation", {})),
+        delivery_prompt(spec["delivery"]),
+    ]
     return Path(__file__).with_name("research.md").read_text().format(
-        instructions=spec["instructions"], notes=spec.get("notes", ""),
-        objective=goal.describe(), requirements=document({k: v for k, v in policy.items() if k != "reviewer"}),
-        delivery=document(spec["delivery"]), capabilities=", ".join(spec["capabilities"]),
+        task="\n\n".join(section.strip() for section in sections if section.strip()),
         python=shlex.quote(sys.executable),
     )
 

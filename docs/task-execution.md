@@ -70,7 +70,7 @@ with workload replacing shapes and validation supplying runner overrides.
 The earlier `adapter=..., source=...` Python spelling remains supported.
 The binding is not another task, executor or research loop.
 
-All commands take `aka task --root ROOT ...`. The default root is
+Parent commands take `aka task --root ROOT ...`. The default root is
 `~/.atrex/aka-tasks`. Output is JSON; handled errors go to stderr and exit 1.
 
 | Command | Arguments | Behavior |
@@ -87,7 +87,6 @@ All commands take `aka task --root ROOT ...`. The default root is
 | `submit-candidate` | `TASK_ID EVALUATION_ID` | Publish an eligible acceptance evaluation |
 
 `work TASK_ID` is the foreground worker entry used by detached execution.
-`invoke` is the coding Agent's tool client, not the parent task-management API.
 
 ### Submission manifest
 
@@ -187,21 +186,20 @@ separate universal top-level fields that AKA can infer.
 
 ## Coding-Agent tools and GPU operations
 
-The worker starts a loopback HTTP endpoint with a random task-scoped token. Its
-client is `aka task invoke OPERATION ...`, using injected `AKA_TASK_ENDPOINT`
-and `AKA_TASK_TOKEN`. Allowed operations:
+The worker binds the Agent to one task through a loopback HTTP endpoint.
+The six commands below use the session's injected `AKA_TASK_ENDPOINT` and
+`AKA_TASK_TOKEN`. Run them from the candidate workspace.
 
-| Operation | Arguments |
+| Agent command | Purpose |
 | --- | --- |
-| `measure` | optional `--scope`, `--evaluation-id` |
-| `submit-candidate` | required `--evaluation-id` |
-| `results` | none |
-| `events` | optional `--after` |
-| `execute` | internal transport for `aka execution`, described below |
-| `case` | operator, logical M, source and mode via `aka case` |
+| `aka results` | Inspect measurements and published candidates. |
+| `aka events [--after SEQ]` | Read task events and parent feedback. |
+| `aka case` | List or run a predefined single-case experiment from `case.json`. |
+| `aka execution` | Run a custom experiment or retrieve a case or command receipt by `execution_id`. |
+| `aka measure [--scope SCOPE] [--evaluation-id ID]` | Run the contract on the committed candidate (default scope `acceptance`) or recover an evaluation. |
+| `aka submit-candidate --evaluation-id ID` | Publish a candidate using the `id` of a passing full acceptance evaluation. |
 
-The coding Agent uses the existing `aka execution` entry point inside its bound
-session. The task selects the backend; the Agent selects commands and experiments:
+The task selects the backend. For custom experiments, the Agent supplies the command and files.
 
 ```sh
 aka execution --input probe.py=scratch/probe.py --output report.txt -- python3 probe.py
@@ -226,12 +224,17 @@ its object implements the existing Executor protocol. `on_job` checkpoints a
 remote identity before waiting. JobResult can carry the raw ExecutionReceipt at
 `details['receipt']`; otherwise stdout/stderr/exit_code are normalized by the host.
 
-### CUDA Graph timing
+### GPU graph timing
 
-Command contracts, `aka case` and `aka execution` can call the same helper on
-Linux NVIDIA GPUs with PyTorch supporting `CUDAGraph(keep_graph=True)` and
-`raw_cuda_graph()`. AKA ships the helper with the command. Preserve the
-provided `PYTHONPATH` when adding dependencies in a shell wrapper.
+Command contracts, `aka case` and `aka execution` share the same timing helper.
+AKA ships it with each command. Preserve the provided `PYTHONPATH` when
+adding dependencies in a shell wrapper.
+
+The helper uses PyTorch's `torch.cuda` graph and event APIs on Linux,
+including ROCm builds. It requires `CUDAGraph(keep_graph=True)` and
+`raw_cuda_graph()`. To detect empty captures, it queries the graph node
+count through `hipGraphGetNodes` on ROCm or `cuGraphGetNodes` on
+CUDA-compatible runtimes.
 
 ```python
 from aka.bench import measure

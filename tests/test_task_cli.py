@@ -7,10 +7,11 @@ from aka.cli import main
 
 
 class TaskCliTests(unittest.TestCase):
-    def test_help_lists_only_task_commands(self):
+    def test_help_lists_session_and_parent_commands(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["--help"]), 0)
-        self.assertEqual(out.getvalue().strip(), "usage: aka {task,execution,case} [ARGS ...]")
+        self.assertEqual(out.getvalue().strip(),
+                         "usage: aka {results,events,case,execution,measure,submit-candidate,task} [ARGS ...]")
 
     def test_retired_commands_cannot_start(self):
         for name in ("run", "workflow", "optimize"):

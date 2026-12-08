@@ -1,4 +1,4 @@
-"""Summarize measured acceptance latencies for a resumed research session."""
+"""Describe the optimization goal and summarize measured acceptance latencies."""
 from collections import Counter
 import json
 from statistics import geometric_mean
@@ -11,7 +11,7 @@ from .service import assessment
 MICROSECONDS_PER_UNIT = {"ns": 0.001, "us": 1, "µs": 1, "μs": 1, "ms": 1000, "s": 1_000_000}
 
 
-def shape_column(contract, contexts):
+def shape_column(contract, contexts, *, shared_header=True):
     """Join opaque metric contexts to the frozen harness's declared cases for display."""
     def read_file(name):
         return (contract / name).read_bytes()
@@ -46,7 +46,7 @@ def shape_column(contract, contexts):
             fields[key] = {("case", k): v for k, v in spec.items()}
 
     axes = next(iter(fields.values()), {})
-    shared = bool(axes) and len(fields) == len(contexts) and all(
+    shared = shared_header and bool(axes) and len(fields) == len(contexts) and all(
         args.keys() == axes.keys() for args in fields.values()
     )
 
@@ -71,6 +71,42 @@ def shape_column(contract, contexts):
         if counts[label] > 1:
             labels[key] = f"{label} [{key}]"
     return heading, labels
+
+
+def objective_prompt(goal, contract):
+    """Render the Agent's goal while preserving the SDK's serialized description."""
+    if not isinstance(goal, MetricObjective):
+        return goal.describe()
+
+    items = [*goal.metrics, *goal.constraints]
+    contexts = {item["context"] for item in items if item.get("context")}
+    labels = shape_column(contract, contexts, shared_header=False)[1] if contexts else {}
+
+    def metric(item):
+        name = item["name"]
+        if name in ("geomean", "latency_geomean") and item["unit"] in MICROSECONDS_PER_UNIT:
+            name = "the geometric mean latency"
+        context = item.get("context")
+        if context:
+            name += f" for `{context}`"
+            if labels[context] != context:
+                name += " " + labels[context]
+        return name
+
+    lines = []
+    if len(goal.metrics) > 1:
+        lines.append("Compare metrics in order. Use the next metric to break ties."
+                     if goal.ordering == "lexicographic" else
+                     "A Pareto improvement must improve at least one metric without worsening any other.")
+    for item in goal.metrics:
+        unit = "microseconds" if item["unit"] in ("us", "µs", "μs") else item["unit"]
+        lines.append(f"{item['direction'].capitalize()} {metric(item)}, measured in {unit}.")
+        if item.get("tolerance"):
+            lines.append(f"Treat differences up to {item['tolerance']} {unit} as a tie for this metric.")
+    for item in goal.constraints:
+        bound = "at most" if item["operator"] == "le" else "at least"
+        lines.append(f"Keep {metric(item)} {bound} {item['limit']} {item['unit']}.")
+    return "\n".join(lines)
 
 
 def latencies(record):
@@ -109,7 +145,7 @@ def comparison_prompt(db, task_id, contract, goal, candidate, full_prompt=None):
     current = assessment(json.loads(candidate["assessment"]))
     values = latencies(current)
     if not values:
-        return full_prompt or goal.describe()
+        return full_prompt or objective_prompt(goal, contract)
     metrics = goal.metrics if isinstance(goal, MetricObjective) else []
     geometric_objective = (len(metrics) == 1 and metrics[0]["name"] in ("geomean", "latency_geomean")
                            and metrics[0]["direction"] == "minimize" and metrics[0]["unit"] in MICROSECONDS_PER_UNIT
@@ -138,8 +174,8 @@ def comparison_prompt(db, task_id, contract, goal, candidate, full_prompt=None):
         right = f"{new:.3f}" if new is not None else "—"
         return f"{label:<{col_width}}{left} → {right}"
 
-    instruction = full_prompt or goal.describe()
-    if geometric_objective and not full_prompt and not goal.constraints:
+    instruction = full_prompt or objective_prompt(goal, contract)
+    if geometric_objective and not full_prompt and not goal.constraints and not metrics[0].get("tolerance"):
         instruction = f"Continue optimizing the kernel to minimize geometric mean latency across all {len(values)} cases."
     lines = [instruction.rstrip(), "", f"{heading:<{col_width}}Latency in µs ({reference} → candidate)",
              row("Geometric mean", aggregate(best, before) if best is not None else None, None if baseline_only else aggregate(current, values))]
@@ -162,10 +198,11 @@ def continuation_prompt(service, task_id, goal, full_prompt=None):
             AND json_extract(assessment, '$.verdict')='pass'
             ORDER BY (role='candidate') DESC, created DESC, id DESC LIMIT 1
         """, (task_id,)).fetchone()
-        message = full_prompt or goal.describe()
+        contract = service.directory(task_id) / "contract"
         if candidate is not None:
-            message = comparison_prompt(db, task_id, service.directory(task_id) / "contract",
-                                        goal, candidate, full_prompt)
+            message = comparison_prompt(db, task_id, contract, goal, candidate, full_prompt)
+        else:
+            message = full_prompt or objective_prompt(goal, contract)
         if latest is not None and (candidate is None or latest["id"] != candidate["id"]):
             result = json.loads(latest["assessment"] or "{}")
             status = result.get("verdict", latest["state"])

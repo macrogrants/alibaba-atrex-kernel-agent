@@ -549,7 +549,7 @@ class Module:
             supports_resume = True
             def invoke(inner, message, *, resume, reasoning_effort):
                 calls.append(resume)
-                self.assertIn('"name":"cost"', message)
+                self.assertIn("Minimize cost, measured in units.", message)
                 return SimpleNamespace(session_id="persistent-session", exit_status=0, timed_out=False,
                     terminal_usage=TokenUsage(2, 3, 0, 0, 5, "exact"))
             def close(inner): pass

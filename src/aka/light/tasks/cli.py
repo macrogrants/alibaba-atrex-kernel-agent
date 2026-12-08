@@ -1,11 +1,27 @@
-"""JSON command facade for detached task-contract workflows."""
+"""CLI for the current Agent session and parent-managed tasks."""
 from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
 import sys
 from .content import document
+from .runtime import invoke
 from .service import TaskService
+
+
+def bound_command(operation, argv):
+    parser = argparse.ArgumentParser(prog=f"aka {operation}", allow_abbrev=False,
+                                     argument_default=argparse.SUPPRESS)
+    if operation == "events":
+        parser.add_argument("--after", type=int, metavar="SEQ")
+    elif operation == "measure":
+        parser.add_argument("--scope")
+        parser.add_argument("--evaluation-id", metavar="ID")
+    elif operation == "submit-candidate":
+        parser.add_argument("--evaluation-id", required=True, metavar="ID")
+    options = vars(parser.parse_args(argv))
+    print(document(invoke(operation, options)))
+    return 0
 
 
 def main(argv=None):
@@ -41,19 +57,8 @@ def main(argv=None):
     feedback.add_argument("task_id")
     feedback.add_argument("candidate_id")
     feedback.add_argument("json_file")
-    invoke = commands.add_parser("invoke")
-    invoke.add_argument("operation", choices=("measure", "submit-candidate", "results", "events"))
-    invoke.add_argument("--evaluation-id")
-    invoke.add_argument("--scope")
-    invoke.add_argument("--after", type=int)
     args = parser.parse_args(argv)
     try:
-        if args.command == "invoke":
-            from .runtime import invoke
-            result = invoke(args.operation, {key: getattr(args, key) for key in ("evaluation_id", "scope", "after")
-                                             if getattr(args, key) is not None})
-            print(document(result))
-            return 0
         service = TaskService(args.root)
         if args.command == "submit":
             result = service.submit(args.spec, idempotency_key=args.key, start=not args.no_start)
