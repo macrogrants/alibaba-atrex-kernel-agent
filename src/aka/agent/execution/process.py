@@ -151,7 +151,7 @@ def dependency_guard(
 def run_bounded(
     command: list[str],
     cwd: Path,
-    timeout: int | None,
+    timeout: int | float | None,
     env: dict | None = None,
     *,
     spawn=None,
@@ -159,6 +159,7 @@ def run_bounded(
     session_control=None,
     unavailable=None,
     violation=None,
+    on_stdout_line=None,
 ) -> tuple[str, str, int, bool]:
     """Bound active Agent time; admitted host waits suspend the owned tree."""
     from ..provider import validate_timeout
@@ -169,13 +170,46 @@ def run_bounded(
     spawn = spawn or spawn_session
     proc = None
     guard = None
+    stdout_thread = None
+    stderr_thread = None
     guard_stop = threading.Event()
     groups, failures = set(), []
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    output_lock = threading.Lock()
     timed_out = False
     started = time.monotonic()
     last_heartbeat = started
-    last_output_change = started
-    output_sizes = (0, 0)
+    output_state = [0, 0, started]
+
+    def read_stdout(stream):
+        try:
+            for line in stream:
+                stdout_chunks.append(line)
+                with output_lock:
+                    output_state[0] += len(line)
+                    output_state[2] = time.monotonic()
+                if on_stdout_line is not None:
+                    try:
+                        on_stdout_line(line)
+                    except Exception:
+                        pass
+        finally:
+            stream.close()
+
+    def read_stderr(stream):
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                with output_lock:
+                    output_state[1] += len(chunk)
+                    output_state[2] = time.monotonic()
+        finally:
+            stream.close()
+
     try:
         control.clock.start()
         proc = spawn(
@@ -185,6 +219,14 @@ def run_bounded(
         )
         groups.add(proc.pid)
         control.attach(proc.pid)
+        stdout_thread = threading.Thread(
+            target=read_stdout, args=(proc.stdout,), name=f"agent-stdout-{proc.pid}", daemon=True
+        )
+        stderr_thread = threading.Thread(
+            target=read_stderr, args=(proc.stderr,), name=f"agent-stderr-{proc.pid}", daemon=True
+        )
+        stdout_thread.start()
+        stderr_thread.start()
         guard = threading.Thread(target=dependency_guard,
             args=(proc, guard_stop, failures, env or {}, groups, violation, unavailable),
             name=f"agent-monitor-{proc.pid}", daemon=True)
@@ -195,32 +237,45 @@ def run_bounded(
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
             try:
-                stdout, stderr = proc.communicate(timeout=min(.1, remaining))
+                proc.wait(timeout=min(.1, remaining))
                 break
-            except subprocess.TimeoutExpired as exc:
+            except subprocess.TimeoutExpired:
                 if control.clock.remaining(timeout) <= 0:
                     raise
                 now = time.monotonic()
-                sizes = (len(exc.output or b""), len(exc.stderr or b""))
-                if sizes != output_sizes:
-                    last_output_change, output_sizes = now, sizes
+                with output_lock:
+                    stdout_size, stderr_size, last_output_change = output_state
                 if now - last_heartbeat >= AGENT_HEARTBEAT_SECONDS:
                     print(f"[agent-heartbeat] elapsed={round(now - started)}s "
                         f"active={round(control.clock.active_seconds())}s "
                         f"process_running={proc.poll() is None} "
-                        f"stdout_bytes={sizes[0]} stderr_bytes={sizes[1]} "
+                        f"stdout_bytes={stdout_size} stderr_bytes={stderr_size} "
                         f"output_unchanged_seconds={round(now - last_output_change)}", flush=True)
                     last_heartbeat = now
+        stdout_thread.join()
+        stderr_thread.join()
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
     except subprocess.TimeoutExpired:
         timed_out = True
         control.kill()
-        signal_process_groups(groups, signal.SIGKILL)
-        stdout, stderr = proc.communicate()
+        signal_process_groups(groups | descendant_process_groups(proc.pid), signal.SIGKILL)
+        proc.wait()
+        if stdout_thread is not None:
+            stdout_thread.join(timeout=2)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
     except BaseException:
         control.kill()
         if proc is not None:
             signal_process_groups(groups | descendant_process_groups(proc.pid), signal.SIGKILL)
-            proc.communicate()
+            proc.wait()
+        if stdout_thread is not None:
+            stdout_thread.join(timeout=2)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
         raise
     finally:
         guard_stop.set()

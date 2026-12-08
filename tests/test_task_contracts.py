@@ -745,6 +745,399 @@ class Module:
         self.assertEqual(self.service.status(self.task)["executions"], 1)
         self.assertEqual(self.service.status(self.task)["evaluations"], 0)
 
+    def test_resumed_session_always_uses_short_prompt_even_after_interruption(self):
+        from aka.contracts.agent import TokenUsage
+        self.spec["agent"] = {"runtime": "claude"}
+        self.spec["budget"] = {"evaluations": 8, "episodes": 2}
+        self.write_spec()
+        task = self.service.submit(self.spec_path, idempotency_key="resume-short", start=False)["id"]
+        prompts = []
+        class Session:
+            supports_resume = True
+            def invoke(inner, message, *, resume, reasoning_effort):
+                prompts.append((resume, message))
+                return SimpleNamespace(session_id="persistent-session", exit_status=0, timed_out=False,
+                    terminal_usage=TokenUsage(2, 3, 0, 0, 5, "exact"))
+            def close(inner): pass
+        class Agent:
+            def open_session(inner, *args, **kwargs): return Session()
+            def close(inner): pass
+        run(self.service.root, task, agent_factory=Agent)
+        self.assertEqual([r for r, _ in prompts], [False, True])
+        self.assertIn("Read the frozen contract", prompts[0][1])
+        self.assertNotIn("Read the frozen contract", prompts[1][1])
+        # Simulate an interruption state before reopening the same session.
+        self.service.store.state(task, "interrupted", "AttributeError: simulated crash")
+        with patch.object(self.service, "start"):
+            self.service.control(task, "resume", budget={"episodes": 3})
+        run(self.service.root, task, agent_factory=Agent)
+        self.assertEqual(len(prompts), 3)
+        self.assertTrue(prompts[2][0])
+        self.assertNotIn("Read the frozen contract", prompts[2][1])
+        self.assertIn("Minimize cost, measured in units.", prompts[2][1])
+
+    def test_turn_one_session_id_persisted_before_process_exit(self):
+        import threading
+        from aka.agent.provider import Agent, AgentOptions
+        thread_id = "01234567-89ab-cdef-0123-456789abcdef"
+        observed = threading.Event()
+        seen = []
+        script = (
+            "import json, sys, time\n"
+            f"print(json.dumps({{'type': 'thread.started', 'thread_id': '{thread_id}'}}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        owner = Agent(AgentOptions(timeout_seconds=None))
+        try:
+            def on_session_id(value):
+                seen.append(value)
+                observed.set()
+            session = owner.open_session("codex", self.workspace.resolve(),
+                                         output_directory=(self.root / "sessions").resolve(),
+                                         on_session_id=on_session_id)
+            with patch("aka.agent.native.fresh_session_command", return_value=[sys.executable, "-c", script]):
+                worker = threading.Thread(target=lambda: session.invoke("go", resume=False, reasoning_effort="high"))
+                worker.start()
+                self.assertTrue(observed.wait(5))
+                self.assertEqual(seen, [thread_id])
+                self.assertEqual(session.session_id, thread_id)
+                self.assertTrue(worker.is_alive())
+                session.close()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        finally:
+            owner.close()
+
+    def test_finished_evaluation_recovery_does_not_block_on_measurement_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from aka.light.tasks.execution import execute
+        done_eval = self.service.measure(self.task)
+        done_exec = self.service.command(self.task, argv=[sys.executable, "-c", "print('ok')"])
+        entered, release = threading.Event(), threading.Event()
+
+        def held_execution(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Test owner was not released")
+            return execute(*args, **kwargs)
+
+        with patch("aka.light.tasks.execution.execute", side_effect=held_execution):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                owner = pool.submit(self.service.measure, self.task, role="baseline")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    recovered_eval = self.service.measure(self.task, evaluation_id=done_eval["id"])
+                    recovered_exec = self.service.command(self.task, execution_id=done_exec["execution_id"])
+                    self.assertEqual(recovered_eval["id"], done_eval["id"])
+                    self.assertEqual(recovered_exec["execution_id"], done_exec["execution_id"])
+                finally:
+                    release.set()
+                self.assertEqual(owner.result(timeout=10)["assessment"]["verdict"], "pass")
+
+    def test_bound_session_operations_queue_and_cancel_without_cancelling_task(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        from aka.light.tasks.runtime import TaskRuntime, invoke
+        with TaskRuntime(self.service, self.task) as runtime, patch.dict("os.environ", runtime.environment):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(invoke, "execute", {"argv": [sys.executable, "-c", "import time; time.sleep(0.2); print('first')"]})
+                second = pool.submit(invoke, "execute", {"argv": [sys.executable, "-c", "print('second')"]})
+                r1 = first.result(timeout=10)
+                r2 = second.result(timeout=10)
+            self.assertEqual(r1["receipt"]["status"], "completed")
+            self.assertEqual(r2["receipt"]["status"], "completed")
+            # Now launch a long command and cancel only that evaluation via bound `cancel`.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                slow = pool.submit(invoke, "execute", {"argv": [sys.executable, "-c", "import time; time.sleep(30)"]})
+                target_id = None
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    events = invoke("events", {})
+                    prepared = [e["data"]["evaluation_id"] for e in events if e["kind"] == "evaluation_prepared"]
+                    if len(prepared) >= 3:
+                        target_id = prepared[-1]
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(target_id)
+                cancelled = invoke("cancel", {"evaluation_id": target_id})
+                self.assertTrue(cancelled["cancelled"])
+                slow_result = slow.result(timeout=10)
+            self.assertEqual(slow_result["receipt"]["status"], "cancelled")
+            self.assertEqual(self.service.store.task(self.task)["control"], "run")
+            after = invoke("execute", {"argv": [sys.executable, "-c", "print('still-running')"]})
+            self.assertEqual(after["receipt"]["status"], "completed")
+
+    def test_agent_has_no_default_timeout_and_rejects_agent_seconds_budget(self):
+        from aka.agent.provider import AgentOptions, DEFAULT_AGENT_TIMEOUT_SECONDS
+        from aka.contracts.agent import TokenUsage
+        from aka.light.tasks.binding import validate_budget
+        self.assertIsNone(DEFAULT_AGENT_TIMEOUT_SECONDS)
+        self.assertIsNone(AgentOptions().timeout_seconds)
+        with self.assertRaisesRegex(ValueError, "Budgets require positive integer"):
+            validate_budget({"agent_seconds": 3600})
+        self.spec["agent"] = {"runtime": "claude"}
+        self.spec["budget"] = {"evaluations": 8, "episodes": 1}
+        self.write_spec()
+        task = self.service.submit(self.spec_path, idempotency_key="no-timeout", start=False)["id"]
+        # Inject legacy agent_seconds into stored manifest to verify worker still passes timeout_seconds=None.
+        with self.service.store.transaction() as db:
+            row = self.service.store.task(task)
+            row["manifest"]["budget"]["agent_seconds"] = 3600
+            db.execute("UPDATE tasks SET manifest=? WHERE id=?", (json.dumps(row["manifest"]), task))
+        seen_options = []
+        class FakeAgent:
+            def __init__(inner, options):
+                seen_options.append(options)
+            def open_session(inner, *args, **kwargs):
+                return SimpleNamespace(
+                    supports_resume=True,
+                    invoke=lambda message, *, resume, reasoning_effort: SimpleNamespace(
+                        session_id="s1", exit_status=0, timed_out=False,
+                        terminal_usage=TokenUsage(1, 1, 0, 0, 2, "exact"),
+                    ),
+                    close=lambda: None,
+                )
+            def close(inner): pass
+        with patch("aka.agent.provider.Agent", FakeAgent), patch("aka.light.tasks.agents.preflight"):
+            run(self.service.root, task)
+        self.assertEqual(len(seen_options), 1)
+        self.assertIsNone(seen_options[0].timeout_seconds)
+
+    def test_continuation_prompt_compares_baseline_to_current_best(self):
+        from aka.light.tasks.continuation import continuation_prompt
+        goal = MetricObjective({"metrics": [{"name": "geomean", "unit": "us", "direction": "minimize"}]})
+
+        def record_eval(eval_id, role, created, s1, s2, *, verdict="pass", complete=True, state="finished"):
+            gm = (s1 * s2) ** 0.5
+            payload = {
+                "verdict": verdict,
+                "complete": complete,
+                "environment": "gpu-a",
+                "metrics": [
+                    {"name": "geomean", "value": gm, "unit": "us", "context": ""},
+                    {"name": "latency", "value": s1, "unit": "us", "context": "M1"},
+                    {"name": "latency", "value": s2, "unit": "us", "context": "M16"},
+                ],
+                "reason": "",
+                "failure_kind": "",
+                "details": {},
+            }
+            with self.service.store.transaction() as db:
+                db.execute(
+                    "INSERT INTO evaluations(id,task_id,candidate_id,revision,scope,role,state,plan,assessment,created) "
+                    "VALUES(?,?,?,?,'acceptance',?,?,?, ?,?)",
+                    (eval_id, self.task, "cand-" + eval_id, "rev-" + eval_id, role, state, "{}", json.dumps(payload), created),
+                )
+
+        # Baseline only -> baseline → —
+        record_eval("eval-base", "baseline", 1.0, 20.0, 40.0)
+        msg_base = continuation_prompt(self.service, self.task, goal)
+        self.assertIn("Latency in µs (baseline → current best)", msg_base)
+        self.assertIn("20.000 → —", msg_base)
+        self.assertIn("40.000 → —", msg_base)
+
+        # Add a fast candidate (best), then a later slower passing candidate:
+        # prompt must still compare baseline → current best (not the regressed latest).
+        record_eval("eval-fast", "candidate", 2.0, 10.0, 20.0)
+        record_eval("eval-slow", "candidate", 3.0, 15.0, 30.0)
+        msg_best = continuation_prompt(self.service, self.task, goal)
+        self.assertIn("Latency in µs (baseline → current best)", msg_best)
+        self.assertIn("20.000 → 10.000", msg_best)
+        self.assertIn("40.000 → 20.000", msg_best)
+        self.assertNotIn("15.000", msg_best)
+        self.assertNotIn("no complete passing measurement", msg_best)
+
+        # Add a failed latest acceptance evaluation -> keeps baseline → current best and appends failure notice.
+        record_eval("eval-fail", "candidate", 4.0, 9.0, 18.0, verdict="fail", complete=True)
+        msg_fail = continuation_prompt(self.service, self.task, goal)
+        self.assertIn("20.000 → 10.000", msg_fail)
+        self.assertIn("Latest acceptance evaluation eval-fail: fail (no complete passing measurement).", msg_fail)
+
+    def test_baseline_hardware_info_appears_in_initial_prompt(self):
+        from aka.light.tasks.worker import prompt
+        baseline = self.service.measure(self.task, role="baseline")
+        self.assertEqual(baseline["assessment"]["verdict"], "pass")
+        self.assertIsInstance(baseline["assessment"]["details"].get("hardware"), dict)
+        # Inject realistic GPU hardware metadata to verify initial prompt formatting.
+        gpu_hw = {
+            "device_name": "NVIDIA H100",
+            "arch": "sm_90",
+            "sm_count": 132,
+            "warp_size": 32,
+            "gpu_count": 1,
+            "total_memory_gib": 80.0,
+            "l2_cache_mib": 50.0,
+            "shared_memory_per_block_kib": 227.0,
+            "shared_memory_per_sm_kib": 228.0,
+            "memory_bandwidth_gb_s": 3350.0,
+            "max_sm_clock_mhz": 1980,
+            "driver_version": "570.86",
+            "cuda_version": "12.8",
+            "torch_version": "2.6.0",
+            "tools": ["nvcc", "ncu", "nvdisasm"],
+        }
+        updated = dict(baseline["assessment"])
+        updated["details"] = {**updated.get("details", {}), "hardware": gpu_hw}
+        with self.service.store.transaction() as db:
+            db.execute("UPDATE evaluations SET assessment=? WHERE id=?", (json.dumps(updated), baseline["id"]))
+        task, _, goal = self.service.bind(self.task)
+        rendered = prompt(self.service, self.task, task["manifest"], goal)
+        self.assertIn("Target hardware", rendered)
+        self.assertIn("NVIDIA H100 (sm_90, 132 SMs, warp size 32)", rendered)
+        self.assertIn("80.0 GiB, 50.0 MiB L2 cache, 227.0 KiB max shared memory/block (228.0 KiB/SM), ~3350.0 GB/s peak bandwidth", rendered)
+        self.assertIn("Target tools: nvcc, ncu, nvdisasm", rendered)
+
+    def test_case_runner_profile_and_sass_skip_timing_warmup_and_summarize(self):
+        import os
+        import stat
+        import subprocess
+        work = self.root / "case-runner-test"
+        work.mkdir()
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        fake_ncu = bin_dir / "ncu"
+        fake_ncu.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--import' in args:\n"
+            "    if '--csv' in args:\n"
+            "        print('ID,Kernel Name,Grid Size,Block Size,Metric Name,Metric Unit,Metric Value')\n"
+            "        print('0,gemm_kernel,\"(148,1,1)\",\"(256,1,1)\",Duration,usecond,4.25')\n"
+            "        print('0,gemm_kernel,\"(148,1,1)\",\"(256,1,1)\",Compute (SM) Throughput,%,82.5')\n"
+            "        print('0,gemm_kernel,\"(148,1,1)\",\"(256,1,1)\",DRAM Throughput,%,71.2')\n"
+            "        print('0,gemm_kernel,\"(148,1,1)\",\"(256,1,1)\",Achieved Occupancy,%,62.5')\n"
+            "        print('0,gemm_kernel,\"(148,1,1)\",\"(256,1,1)\",Registers Per Thread,register/thread,128')\n"
+            "    elif 'sass' in args:\n"
+            "        print('Function : gemm_kernel')\n"
+            "        print('/*0000*/ HMMA.16816.F32 R4, R2, R6, R4 ;')\n"
+            "        print('/*0010*/ HMMA.16816.F32 R8, R2, R6, R8 ;')\n"
+            "        print('/*0020*/ LDL.E R10, [R0] ;')\n"
+            "        print('/*0030*/ STL.E [R0], R10 ;')\n"
+            "    else:\n"
+            "        print('Full NCU details text')\n"
+            "    raise SystemExit(0)\n"
+            "if '--clock-control' in args and args[args.index('--clock-control') + 1] == 'base':\n"
+            "    sys.stderr.write('ERR_NVGPUCTRPERM: clock lock denied\\n')\n"
+            "    raise SystemExit(1)\n"
+            "idx = args.index('--export') + 2\n"
+            "child = subprocess.run(args[idx:])\n"
+            "pathlib.Path('aka-case.ncu-rep').write_bytes(b'fake-rep')\n"
+            "raise SystemExit(child.returncode)\n"
+        )
+        fake_ncu.chmod(fake_ncu.stat().st_mode | stat.S_IEXEC)
+        # Harness emits pass WITHOUT latency when AKA_CASE_MODE != measure, and checks warmup env.
+        harness = work / "harness.py"
+        harness.write_text(
+            "import json, os\n"
+            "assert int(os.environ['AKA_CASE_WARMUP']) >= 10\n"
+            "print('AKA_TASK_RESULT=' + json.dumps({'verdict': 'pass', 'complete': True, 'metrics': []}))\n"
+        )
+        runner = Path(__file__).resolve().parents[1] / "src/aka/light/tasks/case_runner.py"
+        base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "AKA_CASE_ID": "op/M1"}
+
+        prof = subprocess.run([sys.executable, str(runner), sys.executable, str(harness)],
+                              cwd=work, env={**base_env, "AKA_CASE_MODE": "profile"},
+                              capture_output=True, text=True, check=True)
+        prof_lines = [l.removeprefix("AKA_CASE_SUMMARY=") for l in prof.stdout.splitlines() if l.startswith("AKA_CASE_SUMMARY=")]
+        self.assertEqual(len(prof_lines), 1)
+        prof_summary = json.loads(prof_lines[0])
+        self.assertEqual(prof_summary["clock_control"], "none")
+        self.assertEqual(prof_summary["warmup"], 10)
+        self.assertEqual(prof_summary["kernels"][0]["duration_us"], 4.25)
+        self.assertEqual(prof_summary["kernels"][0]["registers_per_thread"], 128)
+        self.assertTrue((work / "aka-case.profile.txt").is_file())
+
+        sass = subprocess.run([sys.executable, str(runner), sys.executable, str(harness)],
+                              cwd=work, env={**base_env, "AKA_CASE_MODE": "sass"},
+                              capture_output=True, text=True, check=True)
+        self.assertNotIn("/*0000*/", sass.stdout)  # Raw SASS is written to file, not dumped to stdout.
+        sass_lines = [l.removeprefix("AKA_CASE_SUMMARY=") for l in sass.stdout.splitlines() if l.startswith("AKA_CASE_SUMMARY=")]
+        self.assertEqual(len(sass_lines), 1)
+        sass_summary = json.loads(sass_lines[0])
+        self.assertEqual(sass_summary["total_instructions"], 4)
+        self.assertEqual(sass_summary["local_loads"], 1)
+        self.assertEqual(sass_summary["local_stores"], 1)
+        self.assertEqual(sass_summary["top_opcodes"][0], {"opcode": "HMMA", "count": 2})
+        self.assertTrue((work / "aka-case.sass.txt").is_file())
+
+    def test_results_summary_and_events_tail_and_kind_filters(self):
+        import contextlib
+        import io
+        from aka.cli import main as cli_main
+        from aka.light.tasks.runtime import TaskRuntime
+        # Populate baseline + 7 published candidates + 1 unsubmitted passing candidate + 60 events.
+        with self.service.store.transaction() as db:
+            for idx, (eid, role, cost, publish) in enumerate([
+                ("eval-b", "baseline", 20.0, False),
+                ("eval-c1", "candidate", 15.0, True),
+                ("eval-c2", "candidate", 12.0, True),
+                ("eval-c3", "candidate", 10.0, True),
+                ("eval-c4", "candidate", 14.0, True),
+                ("eval-c5", "candidate", 13.0, True),
+                ("eval-c6", "candidate", 11.0, True),
+                ("eval-c7", "candidate", 16.0, True),
+                ("eval-unsub", "candidate", 9.5, False),
+            ], start=1):
+                assess = {
+                    "verdict": "pass",
+                    "complete": True,
+                    "environment": "gpu-a",
+                    "metrics": [{"name": "cost", "value": cost, "unit": "units", "context": ""}],
+                    "reason": "",
+                    "failure_kind": "",
+                    "details": {"big_blob": "x" * 2000},
+                }
+                db.execute(
+                    "INSERT INTO evaluations(id,task_id,candidate_id,revision,scope,role,state,plan,assessment,created) "
+                    "VALUES(?,?,?,?,'acceptance',?,'finished','{}',?,?)",
+                    (eid, self.task, "src-" + eid, "rev-" + eid, role, json.dumps(assess), float(idx)),
+                )
+                if publish:
+                    db.execute(
+                        "INSERT INTO submissions VALUES(?,?,?,?,?,?)",
+                        ("cand-" + eid, self.task, "src-" + eid, eid, "rev-" + eid, float(idx)),
+                    )
+            for i in range(60):
+                kind = "integration_feedback" if i % 20 == 0 else "evaluation_prepared"
+                self.service.store.emit(db, self.task, kind, {"index": i})
+
+        with TaskRuntime(self.service, self.task) as runtime, patch.dict("os.environ", runtime.environment):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli_main(["results"]), 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["counts"], {"candidates": 7, "evaluations": 9, "frontier": 1})
+            self.assertEqual(summary["frontier"], ["cand-eval-c3"])
+            self.assertEqual(len(summary["top_candidates"]), 5)
+            self.assertEqual(len(summary["recent_evaluations"]), 5)
+            self.assertEqual([u["id"] for u in summary["unsubmitted_passing"]], ["eval-unsub"])
+            self.assertNotIn("big_blob", out.getvalue())
+
+            out_full = io.StringIO()
+            with contextlib.redirect_stdout(out_full):
+                self.assertEqual(cli_main(["results", "--full"]), 0)
+            self.assertLess(len(out.getvalue()), len(out_full.getvalue()))
+
+            out_eval = io.StringIO()
+            with contextlib.redirect_stdout(out_eval):
+                self.assertEqual(cli_main(["results", "--evaluation-id", "eval-unsub"]), 0)
+            self.assertEqual(json.loads(out_eval.getvalue())["evaluation"]["id"], "eval-unsub")
+
+            out_ev_default = io.StringIO()
+            with contextlib.redirect_stdout(out_ev_default):
+                self.assertEqual(cli_main(["events"]), 0)
+            ev_default = json.loads(out_ev_default.getvalue())
+            self.assertEqual(len(ev_default), 50)
+            self.assertEqual(ev_default[-1]["data"]["index"], 59)
+
+            out_ev_tail = io.StringIO()
+            with contextlib.redirect_stdout(out_ev_tail):
+                self.assertEqual(cli_main(["events", "--tail", "3", "--kind", "integration_feedback"]), 0)
+            ev_tail = json.loads(out_ev_tail.getvalue())
+            self.assertEqual([e["data"]["index"] for e in ev_tail], [0, 20, 40])
+
     def test_local_execution_cancels_running_process(self):
         import threading
         from aka.light.execution.task_transport import execute

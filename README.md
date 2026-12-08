@@ -11,7 +11,7 @@ aka task --help
 ```
 
 Inside a bound Agent session, use `aka results`, `aka events`, `aka case`,
-`aka execution`, `aka measure` and `aka submit-candidate`. Parent workflows
+`aka execution`, `aka measure`, `aka cancel` and `aka submit-candidate`. Parent workflows
 manage tasks with `aka task`.
 
 Use `aka.submit(..., execution={"backend": "local"})` for local experiments. For an existing Pod, select `remote` and supply its placement and transport settings. Research commands use the same target as evaluation. Use `aka.job(task_id)` to reconnect, `job.results()` to select a candidate and `job.export(candidate_id, destination)` to retrieve its source.

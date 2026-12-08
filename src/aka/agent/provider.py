@@ -24,7 +24,7 @@ from .resources import shell_guard_path
 from .environment import HOST_TRANSPORT_PREFIXES as _HOST_TRANSPORT_PREFIXES, EXPLICIT_ROUTING, POLICY_ENVIRONMENT_PREFIX, filter_environment, host_transport
 
 
-DEFAULT_AGENT_TIMEOUT_SECONDS = 8 * 60 * 60
+DEFAULT_AGENT_TIMEOUT_SECONDS: float | None = None
 
 _STANDARD_ENVIRONMENT = {
     "PATH", "PYTHONPATH", "HOME", "TERM", "LANG", "LANGUAGE", "TZ",
@@ -369,7 +369,7 @@ class Agent:
             context.processes.add(process)
             return process
 
-    def _execute(self, command, cwd, timeout, env=None):
+    def _execute(self, command, cwd, timeout, env=None, *, on_stdout_line=None):
         limit = timeout if timeout is not None else self.options.timeout_seconds
         values = dict(env or {})
         remaining = values.get("ATREX_AGENT_TIMEOUT_SECONDS")
@@ -447,6 +447,7 @@ class Agent:
                 violation=self._violation,
                 inherited_descriptors=launch.pass_fds,
                 session_control=control,
+                on_stdout_line=on_stdout_line,
             )
         finally:
             try:
@@ -491,6 +492,7 @@ class Agent:
         output_directory=None,
         access=None,
         reopen=False,
+        on_session_id=None,
     ):
         from .native import NativeSession
 
@@ -512,6 +514,8 @@ class Agent:
                 access=access,
                 release_environment=self._release,
                 cancel_environment=self._cancel,
+                on_session_id=on_session_id,
+                stream_executor=self._execute,
             )
             self._sessions.add(session)
             return session

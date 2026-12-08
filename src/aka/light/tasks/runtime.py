@@ -115,25 +115,29 @@ class TaskRuntime:
     def call(self, operation, args):
         allowed = {"execute": {"argv", "files", "outputs", "environment", "execution_id", "launch_mode", "source_mode"},
                    "case": {"case_id", "list_only", "source", "mode"},
-                   "measure": {"scope", "evaluation_id"}, "submit-candidate": {"evaluation_id"},
+                   "measure": {"scope", "evaluation_id"}, "cancel": {"evaluation_id"},
+                   "submit-candidate": {"evaluation_id"},
                    "artifact": {"artifact_id", "offset", "size"},
-                   "results": set(), "events": {"after"}}
+                   "results": {"summary", "top", "evaluation_id", "candidate_id"},
+                   "events": {"after", "tail", "kind"}}
         if operation not in allowed or set(args) - allowed[operation]:
             raise ValueError("Unsupported task tool or arguments")
         if operation == "case":
             from .case_cli import run_case
-            return run_case(self.service, self.task_id, **args)
+            return run_case(self.service, self.task_id, **args, _wait=True)
         if operation == "execute":
-            return self.service.command(self.task_id, **args)
+            return self.service.command(self.task_id, **args, _wait=True)
+        if operation == "cancel":
+            return self.service.cancel_evaluation(self.task_id, args["evaluation_id"])
         if operation=='artifact':return self.service.artifact(self.task_id,**args)
         if operation == "measure":
-            result = self.service.measure(self.task_id, **args)
+            result = self.service.measure(self.task_id, **args, _wait=True)
             return {k: result[k] for k in ("id", "candidate_id", "revision", "scope", "state", "job_id", "assessment")}
         if operation == "submit-candidate":
             return self.service.submit_candidate(self.task_id, args["evaluation_id"])
         if operation == "results":
-            return self.service.results(self.task_id)
-        return self.service.events(self.task_id, after=args.get("after", 0))
+            return self.service.results(self.task_id, **args)
+        return self.service.events(self.task_id, **args)
 
 
 def invoke(operation, args):

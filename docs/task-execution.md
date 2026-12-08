@@ -37,10 +37,14 @@ The task's frozen contract defines formal acceptance. The caller decides when
 to inspect candidates, perform integration tests and adopt a result.
 
 Concurrent external measurement requests receive `TaskBusy` (HTTP 409 from the
-session tool host) without changing task or evaluation state. Recovery workers
-wait for the current measurement owner, then reuse the saved evaluation and GPU
-receipt. Use task start/resume to recover interrupted work rather than launching
-independent review or measurement recovery loops for the same task.
+session tool host) without changing task or evaluation state. Bound Agent session
+operations (`aka execution`, `aka case`, `aka measure`) queue on the task lock
+instead of failing immediately, already-finished evaluations can be read without
+acquiring the lock, and `aka cancel ID` cancels a single in-flight operation
+without cancelling the task. Recovery workers wait for the current measurement
+owner, then reuse the saved evaluation and GPU receipt. Use task start/resume to
+recover interrupted work rather than launching independent review or measurement
+recovery loops for the same task.
 
 `contract` is either a reusable contract-package directory or
 `{"binding": "team.module.v1", "source": domain_context}`. A directory contains
@@ -148,25 +152,23 @@ options overriding them.
 
 Budget fields: `evaluations` defaults to 100 and includes baseline/seed;
 `executions` defaults to 100 and independently bounds research commands;
-`episodes` defaults to 1 and counts native Agent invocations;
-`agent_seconds` defaults to 3600 per invocation; `tokens`, when specified, controls
+`episodes` defaults to 1 and counts native Agent invocations; `tokens`, when specified, controls
 future admission using reported research and independent-review usage, not an in-flight hard stop. Unknown usage
-blocks further budgeted admission. All explicit budget values are positive ints.
+blocks further budgeted admission. Agent invocations have no per-invocation wall-clock timeout. All explicit budget values are positive ints.
 Resume budget values replace total limits, not the amount remaining. Existing
 usage, source, candidates, contract ID and native session are retained. Limits
-are read before the next admission; `agent_seconds` takes effect when a worker
-opens its session and never changes an already running invocation's deadline.
+are read before the next admission.
 The ledger holds the current budget; task.json in the task directory preserves
 the original submission, while export includes the current manifest.
-When a budget top-up reopens the same research session, the next prompt contains
-the objective and any parent feedback. New sessions and workers recovering
-directly from an interruption receive the full research instructions.
+When reopening an existing research session (after budget exhaustion or an
+interruption), the next prompt contains the concise continuation summary
+(objective, comparison table and any parent feedback). Only new sessions
+receive the full research instructions.
 Continuations with per-shape timings include a two-column comparison of
-absolute latencies in microseconds. The left value comes from the best matching
-accepted implementation published before the candidate was evaluated, or the
-frozen baseline when it is the first comparison. The right value comes from
-the latest complete passing candidate measurement. Missing measurements appear
-as a dash. Rows are matched by the harness metric's exact `context` key.
+absolute latencies in microseconds (`baseline → current best`). The left value
+comes from the matching frozen baseline measurement. The right value comes from
+the current best eligible passing candidate measurement. Missing measurements
+appear as a dash. Rows are matched by the harness metric's exact `context` key.
 The first column uses the workload parameters from the frozen case catalog or
 `shapes.json`, including constructor and input arguments when provided.
 Cases with common arguments share a tuple header. Other cases display named
@@ -187,16 +189,17 @@ separate universal top-level fields that AKA can infer.
 ## Coding-Agent tools and GPU operations
 
 The worker binds the Agent to one task through a loopback HTTP endpoint.
-The six commands below use the session's injected `AKA_TASK_ENDPOINT` and
+The seven commands below use the session's injected `AKA_TASK_ENDPOINT` and
 `AKA_TASK_TOKEN`. Run them from the candidate workspace.
 
 | Agent command | Purpose |
 | --- | --- |
-| `aka results` | Inspect measurements and published candidates. |
-| `aka events [--after SEQ]` | Read task events and parent feedback. |
+| `aka results [--top N \| --evaluation-id ID \| --candidate-id ID \| --full]` | Inspect compact frontier/baseline/recent summary (or detailed evaluation/candidate/full output). |
+| `aka events [--tail N] [--after SEQ] [--kind KIND]` | Read task events and parent feedback (defaults to the latest 50 events). |
 | `aka case` | List or run a predefined single-case experiment from `case.json`. |
 | `aka execution` | Run a custom experiment or retrieve a case or command receipt by `execution_id`. |
 | `aka measure [--scope SCOPE] [--evaluation-id ID]` | Run the contract on the committed candidate (default scope `acceptance`) or recover an evaluation. |
+| `aka cancel ID` | Cancel a single in-flight `execution`, `case` or `measure` operation without cancelling the task. |
 | `aka submit-candidate --evaluation-id ID` | Publish a candidate using the `id` of a passing full acceptance evaluation. |
 
 The task selects the backend. For custom experiments, the Agent supplies the command and files.
@@ -352,9 +355,16 @@ Existing contracts with an `operators` mapping expose IDs such as
 `projection/M1` in `--list`. Selecting that ID supplies the original operator
 and logical M to the frozen harness.
 
-For profiling, warm up and enclose one representative operator call in an NVTX
-push/pop range named `aka_case`. The target needs Nsight Compute (`ncu`).
-Profile and SASS modes retain `aka-case.ncu-rep`; SASS also retains the full
-disassembly in `aka-case.sass.txt`. From a bound session, retrieve the original
-receipt with `aka execution --execution-id ID`. These commands consume the
-research execution budget. Publishing a candidate requires full acceptance.
+For profiling, run at least `AKA_CASE_WARMUP` (default 10) warmup launches before
+enclosing one representative warmed call in an NVTX push/pop range named
+`aka_case` (or use `aka.bench.profile(fn, args)`). When `AKA_CASE_MODE` is
+`profile` or `sass`, harnesses may exit right after correctness and NVTX capture
+without running the full latency loop. The target needs Nsight Compute (`ncu`);
+AKA prefers `--clock-control base` and falls back to `--clock-control none` if
+clock locking is unavailable. Profile and SASS modes return a compact JSON
+summary on stdout while retaining `aka-case.ncu-rep`, `aka-case.profile.txt`
+(`profile`) and `aka-case.sass.txt` (`sass`) as downloadable artifacts. From a
+bound session, retrieve the original receipt with `aka execution --execution-id ID`
+or download an artifact with `aka execution --artifact SHA256 --save PATH`. These
+commands consume the research execution budget. Publishing a candidate requires
+full acceptance.

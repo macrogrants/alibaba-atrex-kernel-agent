@@ -171,6 +171,8 @@ class NativeSession:
         cancel_environment=None,
         session_hooks=None,
         reopen=False,
+        on_session_id=None,
+        stream_executor=None,
     ):
         from .session_hooks import SessionHooks
         self._hooks = session_hooks or SessionHooks()
@@ -241,6 +243,8 @@ class NativeSession:
             self._dsh_observer = DshSessionLedgerObserver(environment, self._session_id)
         self._requested_session_id = session_id
         self._executor = executor
+        self._stream_executor = stream_executor
+        self._on_session_id = on_session_id
         self._closed = False
         self._invoked = False
         self._check_open = check_open
@@ -336,9 +340,26 @@ class NativeSession:
             )
         invocation_environment = self._runtime._adapter.prepare_environment(
             invocation_environment, reasoning_effort=reasoning_effort)
+        def observe_stdout_line(line: str) -> None:
+            if self._session_id:
+                return
+            observed = session_id_from_stream(
+                self.runtime_id, line, self._requested_session_id
+            )
+            if observed:
+                self._session_id = observed
+                if self._on_session_id is not None:
+                    self._on_session_id(observed)
+
         try:
-            stdout, stderr, exit_status, timed_out = self._executor(
-                command, self.workspace, None, invocation_environment)
+            if self._stream_executor is not None:
+                stdout, stderr, exit_status, timed_out = self._stream_executor(
+                    command, self.workspace, None, invocation_environment,
+                    on_stdout_line=observe_stdout_line,
+                )
+            else:
+                stdout, stderr, exit_status, timed_out = self._executor(
+                    command, self.workspace, None, invocation_environment)
         finally:
             self._runtime._adapter.release_environment(invocation_environment)
         exit_status = self._runtime._adapter.validated_exit_status(stdout, exit_status)
@@ -347,8 +368,10 @@ class NativeSession:
         observed_session_id = session_id_from_stream(
             self.runtime_id, stdout, self._requested_session_id
         )
-        if observed_session_id:
+        if observed_session_id and observed_session_id != self._session_id:
             self._session_id = observed_session_id
+            if self._on_session_id is not None:
+                self._on_session_id(observed_session_id)
         stream_session_usage = self._hooks.stream_usage(self.runtime_id, stdout) if is_codex else None
         events, terminal_usage, capabilities, observation_errors = self._hooks.observe(self.runtime_id, stdout, self._session_id,
             self._observer if self._ledger_usable else None, self._runtime._adapter)

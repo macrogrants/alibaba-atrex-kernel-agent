@@ -75,11 +75,38 @@ class Store:
         result["manifest"] = json.loads(result["manifest"])
         return result
 
-    def events(self, task_id, after=0):
+    def events(self, task_id, after=0, *, tail=None, kind=None):
         self.task(task_id)
+        if tail is not None and (type(tail) is not int or tail <= 0):
+            raise ValueError("tail must be a positive integer")
+        kinds = []
+        if isinstance(kind, str):
+            kinds = [item.strip() for item in kind.split(",") if item.strip()]
+        elif isinstance(kind, (list, tuple, set)):
+            for entry in kind:
+                if isinstance(entry, str):
+                    kinds.extend(item.strip() for item in entry.split(",") if item.strip())
+        elif kind is not None:
+            raise ValueError("kind must be a string or list of event kinds")
+        where = ["task_id=?", "seq>?"]
+        params = [task_id, after]
+        if kinds:
+            where.append(f"kind IN ({','.join('?' for _ in kinds)})")
+            params.extend(kinds)
+        clause = " AND ".join(where)
         with self.connect() as db:
-            return [dict(row, data=json.loads(row["data"])) for row in db.execute(
-                "SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT 1000", (task_id, after))]
+            if tail is not None:
+                rows = db.execute(
+                    f"SELECT * FROM events WHERE {clause} ORDER BY seq DESC LIMIT ?",
+                    (*params, tail),
+                ).fetchall()
+                rows.reverse()
+            else:
+                rows = db.execute(
+                    f"SELECT * FROM events WHERE {clause} ORDER BY seq LIMIT 1000",
+                    params,
+                ).fetchall()
+        return [dict(row, data=json.loads(row["data"])) for row in rows]
 
     def evaluation(self, evaluation_id):
         with self.connect() as db:

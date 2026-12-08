@@ -158,8 +158,8 @@ class TaskService:
             "executions": executions, "candidates": submissions, "budget": task["manifest"].get("budget", {}),
             "workspace": str(self.directory(task_id) / "workspace")}
 
-    def events(self, task_id, *, after=0):
-        return self.store.events(task_id, after)
+    def events(self, task_id, *, after=0, tail=None, kind=None):
+        return self.store.events(task_id, after, tail=tail, kind=kind)
 
     def start(self, task_id, *, recover=False):
         task = self.store.task(task_id)
@@ -221,7 +221,7 @@ class TaskService:
             self.store.state(task_id, "paused" if action == "pause" else "cancelled")
         return self.status(task_id)
 
-    def command(self, task_id, *, argv=None, files=None, outputs=None, environment=None, execution_id=None, launch_mode=None, source_mode=None):
+    def command(self, task_id, *, argv=None, files=None, outputs=None, environment=None, execution_id=None, launch_mode=None, source_mode=None, _wait=False):
         """Execute a research command through the task's selected Executor."""
         if execution_id:
             record = self.store.evaluation(execution_id)
@@ -229,7 +229,7 @@ class TaskService:
                 raise ValueError("Execution belongs to another task or is not a research command")
             if any(value is not None for value in (argv, files, outputs, environment, launch_mode, source_mode)):
                 raise ValueError("Recovery uses only the original execution ID")
-            record = self.measure(task_id, evaluation_id=execution_id)
+            record = self.measure(task_id, evaluation_id=execution_id, _wait=_wait)
         else:
             if not isinstance(argv, list) or not argv or not all(isinstance(v, str) for v in argv):
                 raise ValueError("Execution requires a command argv")
@@ -244,9 +244,24 @@ class TaskService:
             if launch_mode is not None and (launch_mode not in {'command','ranks'} or not distributed):
                 raise ValueError('Launch mode requires a configured REMOTE distributed task')
             if distributed:research['launch_mode']=launch_mode or 'command'
-            record = self.measure(task_id, _research=research)
+            record = self.measure(task_id, _research=research, _wait=_wait)
         return {"execution_id": record["id"], "job_id": record["job_id"],
                 "source_id": record["candidate_id"], "receipt": record["receipt"]}
+
+    def cancel_evaluation(self, task_id, evaluation_id):
+        """Request cancellation of a single in-flight evaluation without cancelling the task."""
+        root = self.directory(task_id)
+        record = self.store.evaluation(evaluation_id)
+        if record["task_id"] != task_id:
+            raise ValueError("Evaluation belongs to another task")
+        if record["state"] == "finished" or record["assessment"]:
+            return {"evaluation_id": evaluation_id, "state": record["state"], "cancelled": False}
+        marker = root / "evaluations" / evaluation_id / ".cancel"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        with self.store.transaction() as db:
+            self.store.emit(db, task_id, "evaluation_cancel_requested", {"evaluation_id": evaluation_id})
+        return {"evaluation_id": evaluation_id, "state": record["state"], "cancelled": True}
 
     def artifact(self,task_id,artifact_id,offset=0,size=500000):
         """Read only an artifact declared by this task; never arbitrary CAS data."""
@@ -293,6 +308,12 @@ class TaskService:
         if role not in {"candidate", "baseline"}:
             raise ValueError("Measurement role must be candidate or baseline")
         root = self.directory(task_id)
+        if evaluation_id:
+            record = self.store.evaluation(evaluation_id)
+            if record["task_id"] != task_id:
+                raise ValueError("Evaluation belongs to another task")
+            if record["assessment"]:
+                return record
         with exclusive(root / "measurement.lock", wait=_wait):
             task, adapter, goal = self.bind(task_id)
             spec = task["manifest"]
@@ -351,6 +372,11 @@ class TaskService:
                     raise TypeError("Adapter.prepare must return EvaluationPlan")
                 if plan.kind == "command":
                     plan = replace(plan, request=with_bench(plan.request))
+                    if role == "baseline":
+                        python_bin = sys.executable if spec["target"]["backend"] == "local" else "python3"
+                        req = dict(plan.request)
+                        req["argv"] = [python_bin, ".aka-runtime/aka/hardware.py", *req["argv"]]
+                        plan = replace(plan, request=req)
                 if use_content and plan.kind=='command':
                     from aka.light.execution.remote_cache import Store as ContentStore
                     from aka.light.execution.package import decode_files
@@ -396,10 +422,18 @@ class TaskService:
                 if record["receipt"]:
                     receipt = ExecutionReceipt(**record["receipt"])
                 else:
+                    cancel_marker = root / "evaluations" / evaluation_id / ".cancel"
+
+                    def execution_control():
+                        task_control = self.store.task(task_id)["control"]
+                        if task_control != "run":
+                            return task_control
+                        return "cancel" if cancel_marker.exists() else "run"
+
                     receipt = execute(plan, spec["target"], root / "evaluations" / evaluation_id,
                                       evaluation_id, record["job_id"],
                                       lambda job: self.store.save_job(evaluation_id, job),
-                                      lambda: self.store.task(task_id)["control"],
+                                      execution_control,
                                       **({'recover_unrecorded':True} if recover_unrecorded else {}))
                     with self.store.transaction() as db:
                         db.execute("UPDATE evaluations SET receipt=? WHERE id=?", (document(asdict(receipt)), evaluation_id))
@@ -415,6 +449,12 @@ class TaskService:
                         failed = execution_failure(receipt)
                         if result.verdict != "fail" or failed.failure_kind in {"infrastructure", "unknown"}:
                             result = failed
+                    if role == "baseline":
+                        from aka.hardware import extract_hardware_info
+                        payload_res = receipt.payload.get("result") or receipt.payload
+                        hw = extract_hardware_info(payload_res.get("stdout", "")) if isinstance(payload_res, dict) else None
+                        if hw and "hardware" not in result.details:
+                            result = replace(result, details={**result.details, "hardware": hw})
                 policy = spec.get("config", {}).get("implementation", {})
                 if role == "candidate" and scope == "acceptance" and policy and result.verdict == "pass" and result.complete:
                     from .implementation import check
@@ -490,24 +530,127 @@ class TaskService:
                     "source_id": record["candidate_id"], "evaluation_id": evaluation_id})
         return {"candidate_id": submission_id, "source_id": record["candidate_id"], "evaluation_id": evaluation_id}
 
-    def results(self, task_id):
+    def results(self, task_id, *, summary=False, top=None, evaluation_id=None, candidate_id=None):
         task, adapter, goal = self.bind(task_id)
+        if top is not None and (type(top) is not int or top <= 0):
+            raise ValueError("top must be a positive integer")
         with self.store.connect() as db:
             rows = [dict(row) for row in db.execute("SELECT * FROM submissions WHERE task_id=? ORDER BY created,id", (task_id,))]
             evaluation_rows = [dict(row) for row in db.execute(
                 "SELECT id,role,candidate_id,revision,scope,state,job_id,assessment FROM evaluations WHERE task_id=? ORDER BY created,id", (task_id,))]
         for row in evaluation_rows:
             row["assessment"] = json.loads(row["assessment"]) if row["assessment"] else None
+        if evaluation_id is not None:
+            match = next((row for row in evaluation_rows if row["id"] == evaluation_id), None)
+            if match is None:
+                raise ValueError("Unknown evaluation")
+            return {"task_id": task_id, "evaluation": match}
         values = []
         for row in rows:
             record = self.store.evaluation(row["evaluation_id"])
             values.append({**row, "assessment": record["assessment"]})
+        if candidate_id is not None:
+            match = next((row for row in values if row["id"] == candidate_id), None)
+            if match is None:
+                raise ValueError("Unknown accepted candidate")
+            return {"task_id": task_id, "candidate": match}
         frontier = [row for row in values if not any(
             other["id"] != row["id"] and goal.compare(assessment(other["assessment"]), assessment(row["assessment"])) == "better"
             for other in values)]
-        return {"task_id": task_id, "contract_id": task["manifest"]["contract_id"],
-                "objective": goal.describe(), "candidates": values, "frontier": [r["id"] for r in frontier],
-                "evaluations": evaluation_rows}
+        if not summary and top is None:
+            return {"task_id": task_id, "contract_id": task["manifest"]["contract_id"],
+                    "objective": goal.describe(), "candidates": values, "frontier": [r["id"] for r in frontier],
+                    "evaluations": evaluation_rows}
+
+        from .continuation import aggregate, latencies
+        frontier_ids = [r["id"] for r in frontier]
+        frontier_set = set(frontier_ids)
+
+        def metric_summary(raw_assessment, *, include_cases=False):
+            if not raw_assessment:
+                return {}
+            parsed = assessment(raw_assessment)
+            info = {"verdict": parsed.verdict, "complete": parsed.complete}
+            if parsed.reason:
+                info["reason"] = parsed.reason
+            per_case = latencies(parsed)
+            if per_case:
+                info["geomean_us"] = round(aggregate(parsed, per_case), 3)
+                if include_cases:
+                    info["latencies_us"] = {k: round(v, 3) for k, v in per_case.items()}
+            elif parsed.metrics:
+                info["metrics"] = [
+                    {k: v for k, v in asdict(m).items() if v != ""}
+                    for m in parsed.metrics[:8]
+                ]
+            return info
+
+        def sort_key(row):
+            parsed = assessment(row["assessment"])
+            per_case = latencies(parsed)
+            if per_case:
+                primary = aggregate(parsed, per_case)
+            elif parsed.metrics:
+                primary = parsed.metrics[0].value
+            else:
+                primary = float("inf")
+            return (0 if row["id"] in frontier_set else 1, primary, row["created"], row["id"])
+
+        def compact_candidate(row, *, include_cases=False):
+            return {
+                "id": row["id"],
+                "evaluation_id": row["evaluation_id"],
+                "candidate_id": row["candidate_id"],
+                "revision": row["revision"],
+                "in_frontier": row["id"] in frontier_set,
+                **metric_summary(row["assessment"], include_cases=include_cases),
+            }
+
+        ranked = sorted(values, key=sort_key)
+        top_n = top if top is not None else 5
+        published_eval_ids = {row["evaluation_id"] for row in values}
+        unsubmitted = []
+        baseline_summary = None
+        for row in evaluation_rows:
+            raw = row["assessment"]
+            if not raw:
+                continue
+            parsed = assessment(raw)
+            if (row["role"] == "baseline" and row["scope"] == "acceptance"
+                    and row["state"] == "finished" and parsed.verdict == "pass" and parsed.complete):
+                baseline_summary = {"evaluation_id": row["id"], **metric_summary(raw, include_cases=True)}
+            elif (row["role"] == "candidate" and row["scope"] == "acceptance"
+                    and row["state"] == "finished" and parsed.verdict == "pass" and parsed.complete
+                    and row["id"] not in published_eval_ids and goal.eligible(parsed)):
+                unsubmitted.append({
+                    "id": row["id"],
+                    "candidate_id": row["candidate_id"],
+                    "revision": row["revision"],
+                    **metric_summary(raw, include_cases=False),
+                })
+        recent = [
+            {
+                "id": row["id"],
+                "role": row["role"],
+                "scope": row["scope"],
+                "state": row["state"],
+                "revision": row["revision"],
+                **metric_summary(row["assessment"], include_cases=False),
+            }
+            for row in evaluation_rows[-5:]
+        ]
+        return {
+            "task_id": task_id,
+            "contract_id": task["manifest"]["contract_id"],
+            "objective": goal.describe(),
+            "counts": {"candidates": len(values), "evaluations": len(evaluation_rows), "frontier": len(frontier)},
+            "frontier": frontier_ids,
+            "baseline": baseline_summary,
+            "frontier_candidates": [compact_candidate(r, include_cases=True) for r in frontier],
+            "top_candidates": [compact_candidate(r, include_cases=False) for r in ranked[:top_n]],
+            "unsubmitted_passing": unsubmitted,
+            "recent_evaluations": recent,
+        }
 
     def feedback(self, task_id, candidate_id, value):
         if candidate_id not in {r["id"] for r in self.results(task_id)["candidates"]}:

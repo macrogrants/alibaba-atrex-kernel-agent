@@ -13,7 +13,7 @@ def with_bench(request):
     package = package_files("aka")
     runtime = {
         f"{directory}/aka/{name}": package.joinpath(name).read_text(encoding="utf-8")
-        for name in ("__init__.py", "bench.py")
+        for name in ("__init__.py", "bench.py", "hardware.py")
     }
     return {**request, "runtime_files": runtime, "runtime_path": directory}
 

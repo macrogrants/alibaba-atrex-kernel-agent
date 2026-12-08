@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import os
 import statistics
 
 
@@ -77,3 +78,27 @@ def measure(fn, args, *, warmup=10, repeat=100, calls_per_graph=1) -> MeasureRes
             start.elapsed_time(end) * 1000 / calls_per_graph
             for start, end in zip(events, events[1:])
         ))
+
+
+def profile(fn, args, *, warmup=None, range_name="aka_case"):
+    """Warm up fn(*args) on the GPU, then run one NVTX-delimited capture call."""
+    if warmup is None:
+        warmup = int(os.environ.get("AKA_CASE_WARMUP", "10"))
+    if type(warmup) is not int or warmup < 1:
+        raise ValueError("warmup must be an integer >= 1")
+
+    import torch
+
+    args = tuple(args)
+    device = next((x.device for x in args if torch.is_tensor(x) and x.is_cuda), None)
+    with torch.cuda.device(device):
+        for _ in range(warmup):
+            fn(*args)
+        torch.cuda.synchronize()
+        torch.cuda.nvtx.range_push(range_name)
+        try:
+            result = fn(*args)
+        finally:
+            torch.cuda.nvtx.range_pop()
+        torch.cuda.synchronize()
+        return result

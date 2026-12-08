@@ -12,14 +12,34 @@ from .service import TaskService
 def bound_command(operation, argv):
     parser = argparse.ArgumentParser(prog=f"aka {operation}", allow_abbrev=False,
                                      argument_default=argparse.SUPPRESS)
-    if operation == "events":
+    if operation == "results":
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--summary", action="store_true", help="compact frontier and recent summary (default)")
+        mode.add_argument("--full", action="store_true", help="return all candidates and full evaluations")
+        mode.add_argument("--evaluation-id", metavar="ID", help="inspect one evaluation in detail")
+        mode.add_argument("--candidate-id", metavar="ID", help="inspect one published candidate in detail")
+        parser.add_argument("--top", type=int, metavar="N", help="number of top candidates to include in summary")
+    elif operation == "events":
         parser.add_argument("--after", type=int, metavar="SEQ")
+        parser.add_argument("--tail", type=int, metavar="N", help="return the latest N matching events")
+        parser.add_argument("--kind", action="append", metavar="KIND", help="filter by event kind (repeatable or comma-separated)")
+        parser.add_argument("--all", action="store_true", help="return up to 1000 events from --after instead of the latest 50")
     elif operation == "measure":
         parser.add_argument("--scope")
         parser.add_argument("--evaluation-id", metavar="ID")
+    elif operation == "cancel":
+        parser.add_argument("evaluation_id", metavar="ID")
     elif operation == "submit-candidate":
         parser.add_argument("--evaluation-id", required=True, metavar="ID")
     options = vars(parser.parse_args(argv))
+    if operation == "results":
+        full = options.pop("full", False)
+        if not full and "evaluation_id" not in options and "candidate_id" not in options:
+            options["summary"] = True
+    elif operation == "events":
+        show_all = options.pop("all", False)
+        if not show_all and "after" not in options and "tail" not in options:
+            options["tail"] = 50
     print(document(invoke(operation, options)))
     return 0
 
@@ -32,11 +52,19 @@ def main(argv=None):
     submit.add_argument("spec")
     submit.add_argument("--key", required=True)
     submit.add_argument("--no-start", action="store_true")
-    for name in ("status", "start", "work", "results"):
+    for name in ("status", "start", "work"):
         commands.add_parser(name).add_argument("task_id")
+    results_cmd = commands.add_parser("results")
+    results_cmd.add_argument("task_id")
+    results_cmd.add_argument("--summary", action="store_true")
+    results_cmd.add_argument("--top", type=int)
+    results_cmd.add_argument("--evaluation-id")
+    results_cmd.add_argument("--candidate-id")
     events = commands.add_parser("events")
     events.add_argument("task_id")
     events.add_argument("--after", type=int, default=0)
+    events.add_argument("--tail", type=int)
+    events.add_argument("--kind", action="append")
     control = commands.add_parser("control")
     control.add_argument("task_id")
     control.add_argument("action", choices=("pause", "resume", "cancel"))
@@ -66,8 +94,11 @@ def main(argv=None):
             from .worker import run
             run(args.root, args.task_id)
             result = service.status(args.task_id)
+        elif args.command == "results":
+            result = service.results(args.task_id, summary=args.summary, top=args.top,
+                                     evaluation_id=args.evaluation_id, candidate_id=args.candidate_id)
         elif args.command == "events":
-            result = service.events(args.task_id, after=args.after)
+            result = service.events(args.task_id, after=args.after, tail=args.tail, kind=args.kind)
         elif args.command == "control":
             result = service.control(args.task_id, args.action,
                                      budget=json.loads(Path(args.budget).read_text()) if args.budget else None)

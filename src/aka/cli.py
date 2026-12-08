@@ -5,7 +5,7 @@ import sys
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
-        print("usage: aka {results,events,case,execution,measure,submit-candidate,task} [ARGS ...]")
+        print("usage: aka {results,events,case,execution,measure,cancel,submit-candidate,task} [ARGS ...]")
         return 0
     try:
         return _dispatch(args[0], args[1:])
@@ -16,7 +16,7 @@ def main(argv=None):
 
 
 def _dispatch(name, args):
-    if name in ("results", "events", "measure", "submit-candidate"):
+    if name in ("results", "events", "measure", "cancel", "submit-candidate"):
         from .light.tasks.cli import bound_command
         return bound_command(name, args)
     if name == "task":

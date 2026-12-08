@@ -121,24 +121,50 @@ def aggregate(record, values):
     return geometric_mean(values.values())
 
 
-def previous_best(db, task_id, candidate, current, values, goal):
-    # Publication time matters. A winner published during or after this
-    # measurement cannot be its own historical incumbent.
+def best_candidate(db, task_id, goal):
     rows = db.execute("""
-        SELECT e.assessment FROM submissions s JOIN evaluations e ON e.id=s.evaluation_id
-        WHERE s.task_id=? AND s.created < ? ORDER BY s.created, s.id
-    """, (task_id, candidate["created"]))
-    best, best_score = None, float("inf")
+        SELECT e.id, e.role, e.created, e.assessment,
+               EXISTS(SELECT 1 FROM submissions s WHERE s.task_id=e.task_id AND s.evaluation_id=e.id) AS published
+        FROM evaluations e
+        WHERE e.task_id=? AND e.role='candidate' AND e.scope='acceptance'
+          AND e.state='finished' AND json_extract(e.assessment, '$.complete')=1
+          AND json_extract(e.assessment, '$.verdict')='pass'
+        ORDER BY e.created ASC, e.id ASC
+    """, (task_id,)).fetchall()
+    eligible = []
     for row in rows:
-        other = assessment(json.loads(row["assessment"]))
-        if other.environment != current.environment or not goal.eligible(other):
-            continue
-        timings = latencies(other)
-        if timings.keys() == values.keys():
-            score = aggregate(other, timings)
-            if score < best_score:
-                best, best_score = other, score
-    return best
+        record = assessment(json.loads(row["assessment"]))
+        values = latencies(record)
+        if values and goal.eligible(record):
+            eligible.append((row, record, values))
+    if not eligible:
+        return None
+    frontier = [
+        item for item in eligible
+        if not any(
+            other[0]["id"] != item[0]["id"] and goal.compare(other[1], item[1]) == "better"
+            for other in eligible
+        )
+    ]
+    return min(
+        frontier,
+        key=lambda item: (
+            aggregate(item[1], item[2]),
+            0 if item[0]["published"] else 1,
+            item[0]["created"],
+            item[0]["id"],
+        ),
+    )[0]
+
+
+def latest_baseline(db, task_id):
+    return db.execute("""
+        SELECT id, role, created, assessment FROM evaluations
+        WHERE task_id=? AND role='baseline' AND scope='acceptance'
+          AND state='finished' AND json_extract(assessment, '$.complete')=1
+          AND json_extract(assessment, '$.verdict')='pass'
+        ORDER BY created DESC, id DESC LIMIT 1
+    """, (task_id,)).fetchone()
 
 
 def comparison_prompt(db, task_id, contract, goal, candidate, full_prompt=None):
@@ -151,21 +177,14 @@ def comparison_prompt(db, task_id, contract, goal, candidate, full_prompt=None):
                            and metrics[0]["direction"] == "minimize" and metrics[0]["unit"] in MICROSECONDS_PER_UNIT
                            and not metrics[0].get("context"))
     baseline_only = candidate["role"] == "baseline"
-    best = current if baseline_only else previous_best(db, task_id, candidate, current, values, goal)
-    reference = "previous best" if geometric_objective else "lowest accepted geomean"
-    if baseline_only:
-        reference = "baseline"
-    elif best is None:
-        row = db.execute("""
-            SELECT assessment FROM evaluations WHERE task_id=? AND role='baseline' AND scope='acceptance'
-            AND state='finished' AND created < ? ORDER BY created DESC LIMIT 1
-        """, (task_id, candidate["created"])).fetchone()
+    baseline = current if baseline_only else None
+    if not baseline_only:
+        row = latest_baseline(db, task_id)
         if row and row["assessment"]:
-            baseline = assessment(json.loads(row["assessment"]))
-            if (baseline.verdict == "pass" and baseline.complete and baseline.environment == current.environment
-                    and latencies(baseline).keys() == values.keys()):
-                best, reference = baseline, "baseline"
-    before = latencies(best) if best is not None else {}
+            parsed = assessment(json.loads(row["assessment"]))
+            if parsed.environment == current.environment and latencies(parsed).keys() == values.keys():
+                baseline = parsed
+    before = latencies(baseline) if baseline is not None else {}
     heading, labels = shape_column(contract, values)
     col_width = max(len(heading), len("Geometric mean"), *(len(label) for label in labels.values())) + 4
 
@@ -177,8 +196,8 @@ def comparison_prompt(db, task_id, contract, goal, candidate, full_prompt=None):
     instruction = full_prompt or objective_prompt(goal, contract)
     if geometric_objective and not full_prompt and not goal.constraints and not metrics[0].get("tolerance"):
         instruction = f"Continue optimizing the kernel to minimize geometric mean latency across all {len(values)} cases."
-    lines = [instruction.rstrip(), "", f"{heading:<{col_width}}Latency in µs ({reference} → candidate)",
-             row("Geometric mean", aggregate(best, before) if best is not None else None, None if baseline_only else aggregate(current, values))]
+    lines = [instruction.rstrip(), "", f"{heading:<{col_width}}Latency in µs (baseline → current best)",
+             row("Geometric mean", aggregate(baseline, before) if baseline is not None else None, None if baseline_only else aggregate(current, values))]
     lines.append("")
     for key, latency in values.items():
         lines.append(row(labels[key], before.get(key), None if baseline_only else latency))
@@ -192,19 +211,18 @@ def continuation_prompt(service, task_id, goal, full_prompt=None):
             SELECT id, state, assessment FROM evaluations WHERE task_id=? AND role='candidate'
             AND scope='acceptance' ORDER BY created DESC, id DESC LIMIT 1
         """, (task_id,)).fetchone()
-        candidate = db.execute("""
-            SELECT id, role, created, assessment FROM evaluations WHERE task_id=? AND role IN ('candidate','baseline')
-            AND scope='acceptance' AND state='finished' AND json_extract(assessment, '$.complete')=1
-            AND json_extract(assessment, '$.verdict')='pass'
-            ORDER BY (role='candidate') DESC, created DESC, id DESC LIMIT 1
-        """, (task_id,)).fetchone()
+        candidate = best_candidate(db, task_id, goal) or latest_baseline(db, task_id)
         contract = service.directory(task_id) / "contract"
         if candidate is not None:
             message = comparison_prompt(db, task_id, contract, goal, candidate, full_prompt)
         else:
             message = full_prompt or objective_prompt(goal, contract)
-        if latest is not None and (candidate is None or latest["id"] != candidate["id"]):
+        if latest is not None:
             result = json.loads(latest["assessment"] or "{}")
-            status = result.get("verdict", latest["state"])
-            message += f"\n\nLatest acceptance evaluation {latest['id']}: {status} (no complete passing measurement)."
+            incomplete = (latest["state"] != "finished"
+                          or result.get("complete") is not True
+                          or result.get("verdict") != "pass")
+            if incomplete:
+                status = result.get("verdict", latest["state"])
+                message += f"\n\nLatest acceptance evaluation {latest['id']}: {status} (no complete passing measurement)."
         return message

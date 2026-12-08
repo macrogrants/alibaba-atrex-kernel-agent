@@ -51,8 +51,8 @@ def validate_budget(budget):
     if not isinstance(budget, dict):
         raise ValueError("Budget must be an object")
     for key, value in budget.items():
-        if key not in {"evaluations", "executions", "episodes", "agent_seconds", "tokens"} or type(value) is not int or value <= 0:
-            raise ValueError("Budgets require positive integer evaluations/executions/episodes/agent_seconds/tokens")
+        if key not in {"evaluations", "executions", "episodes", "tokens"} or type(value) is not int or value <= 0:
+            raise ValueError("Budgets require positive integer evaluations/executions/episodes/tokens")
 
 
 def validate_spec(spec):

@@ -42,7 +42,7 @@ def case_recipe(read_file):
     return command, cases, False
 
 
-def run_case(service, task_id, *, case_id=None, list_only=False, source="candidate", mode="measure"):
+def run_case(service, task_id, *, case_id=None, list_only=False, source="candidate", mode="measure", _wait=False):
     if source not in ("baseline", "candidate") or mode not in ("measure", "profile", "sass"):
         raise ValueError("Unsupported single-case source or mode")
     task, _, _ = service.bind(task_id)
@@ -73,17 +73,20 @@ def run_case(service, task_id, *, case_id=None, list_only=False, source="candida
     inputs.update({"candidate/" + k: v for k, v in files.items()})
     inputs["aka_case_runner.py"] = Path(__file__).with_name("case_runner.py").read_bytes()
     outputs = [] if mode == "measure" else ["aka-case.ncu-rep"]
-    if mode == "sass":
+    if mode == "profile":
+        outputs.append("aka-case.profile.txt")
+    elif mode == "sass":
         outputs.append("aka-case.sass.txt")
     environment = {"PYTHONPATH": "candidate", **spec["config"].get("environment", {}),
                    "AKA_CASE_ID": case_id, "AKA_CASE_MODE": mode}
+    environment.setdefault("AKA_CASE_WARMUP", "10")
     if legacy:
         environment.update(AKA_CASE_OPERATOR=legacy_args["operator"], AKA_CASE_M=str(legacy_args["m"]))
     result = service.command(task_id, argv=["python3", "aka_case_runner.py", *command],
                              files=encode_files(inputs), outputs=outputs, environment=environment,
-                             source_mode="explicit")
+                             source_mode="explicit", _wait=_wait)
     receipt = result["receipt"]
-    output = receipt["payload"].get("result", receipt["payload"])
+    output = receipt["payload"].get("result") or receipt["payload"]
     summary = dict(case_id=case_id, **legacy_args, source=source, source_hash=revision, mode=mode,
                    execution_id=result["execution_id"], job_id=result["job_id"], status=receipt["status"])
     if receipt["status"] != "completed":
@@ -96,10 +99,23 @@ def run_case(service, task_id, *, case_id=None, list_only=False, source="candida
             raise ValueError(f"Missing single-case measurement in execution {result['execution_id']}")
         summary["measurement"] = json.loads(rows[0])
     else:
-        summary["output"] = output["stdout"]
+        prefix = "AKA_CASE_SUMMARY="
+        rows = [line[len(prefix):] for line in output.get("stdout", "").splitlines() if line.startswith(prefix)]
+        if rows:
+            summary["summary"] = json.loads(rows[-1])
+        else:
+            summary["output"] = output.get("stdout", "")[:4000]
         summary["report"] = "aka-case.ncu-rep"
-        if mode == "sass":
+        if mode == "profile":
+            summary["details"] = "aka-case.profile.txt"
+        elif mode == "sass":
             summary["sass"] = "aka-case.sass.txt"
+        artifacts = receipt["payload"].get("artifacts")
+        if artifacts:
+            summary["artifacts"] = {
+                name: {k: v for k, v in meta.items() if k in ("artifact_id", "bytes", "oss_url", "path")}
+                for name, meta in artifacts.items() if isinstance(meta, dict)
+            }
     return summary
 
 

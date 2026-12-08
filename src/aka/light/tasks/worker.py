@@ -14,22 +14,6 @@ from .service import TaskService, exclusive
 BUDGET_EXHAUSTED = "Agent admission budget exhausted"
 
 
-def stopped_for_budget(store, task_id):
-    # A restart records "running" before it reopens the session. A newer
-    # episode admission supersedes an older budget stop, even after a crash.
-    with store.connect() as db:
-        last = db.execute("""
-            SELECT kind, data FROM events WHERE task_id=? AND
-                (kind='episode_started' OR
-                 (kind='state_changed' AND json_extract(data, '$.state') != 'running'))
-            ORDER BY seq DESC LIMIT 1
-        """, (task_id,)).fetchone()
-    if last is None or last["kind"] != "state_changed":
-        return False
-    stop = json.loads(last["data"])
-    return stop.get("state") == "finished" and stop.get("reason") == BUDGET_EXHAUSTED
-
-
 def implementation_prompt(policy):
     lines = []
     if policy.get("framework"):
@@ -53,10 +37,27 @@ def delivery_prompt(delivery):
     return document(delivery)
 
 
+def hardware_prompt(service, task_id, spec):
+    from aka.hardware import format_hardware
+    info = None
+    with service.store.connect() as db:
+        row = db.execute("""
+            SELECT assessment FROM evaluations
+            WHERE task_id=? AND role='baseline' AND state='finished' AND assessment IS NOT NULL
+            ORDER BY created DESC, id DESC LIMIT 1
+        """, (task_id,)).fetchone()
+    if row and row["assessment"]:
+        details = json.loads(row["assessment"]).get("details") or {}
+        if isinstance(details.get("hardware"), dict):
+            info = details["hardware"]
+    return format_hardware(info, spec.get("target"))
+
+
 def prompt(service, task_id, spec, goal):
     sections = [
         spec["instructions"],
         objective_prompt(goal, service.directory(task_id) / "contract"),
+        hardware_prompt(service, task_id, spec),
         spec.get("notes", ""),
         implementation_prompt(spec.get("config", {}).get("implementation", {})),
         delivery_prompt(spec["delivery"]),
@@ -135,15 +136,25 @@ def run_sessions(service, task_id, spec, goal, runtime_environment, *, agent_fac
     from aka.contracts.agent import AgentAccess
     from aka.agent.provider import Agent, AgentOptions
     directory = service.directory(task_id)
-    budget = spec.get("budget", {})
     from .agents import resolve
     agent_config, agent_environment = resolve(spec["agent"])
     owner = (agent_factory() if agent_factory else Agent(AgentOptions(
         sandbox=agent_config.get("sandbox", "none"),
-        timeout_seconds=budget.get("agent_seconds", 3600))))
+        timeout_seconds=None)))
     task = service.store.task(task_id)
+
+    def persist_session(observed_id):
+        if not observed_id:
+            return
+        with service.store.transaction() as db:
+            db.execute("UPDATE tasks SET session=? WHERE id=?", (observed_id, task_id))
+
     session = owner.open_session(agent_config.get("runtime", "claude"), directory / "workspace",
-                                 **({} if agent_factory else {"access": AgentAccess(read_only_paths=tuple(directory / name for name in ("contract", "baseline", "seed"))), "reopen": bool(task["session"])}),
+                                 **({} if agent_factory else {
+                                     "access": AgentAccess(read_only_paths=tuple(directory / name for name in ("contract", "baseline", "seed"))),
+                                     "reopen": bool(task["session"]),
+                                     "on_session_id": persist_session,
+                                 }),
                                  session_id=task["session"], output_directory=directory / "sessions",
                                  environment={**agent_environment,
                                               "PYTHONPATH": str(Path(__import__("aka").__path__[0]).parent),
@@ -152,10 +163,7 @@ def run_sessions(service, task_id, spec, goal, runtime_environment, *, agent_fac
                                               **runtime_environment})
     try:
         resume = bool(task["session"])
-        if resume and stopped_for_budget(service.store, task_id):
-            episode_prompt = None
-        else:
-            episode_prompt = prompt(service, task_id, spec, goal)
+        episode_prompt = None if resume else prompt(service, task_id, spec, goal)
         while True:
             task = service.store.task(task_id)
             budget = task["manifest"].get("budget", {})

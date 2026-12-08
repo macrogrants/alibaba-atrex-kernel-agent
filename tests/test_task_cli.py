@@ -11,7 +11,7 @@ class TaskCliTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["--help"]), 0)
         self.assertEqual(out.getvalue().strip(),
-                         "usage: aka {results,events,case,execution,measure,submit-candidate,task} [ARGS ...]")
+                         "usage: aka {results,events,case,execution,measure,cancel,submit-candidate,task} [ARGS ...]")
 
     def test_retired_commands_cannot_start(self):
         for name in ("run", "workflow", "optimize"):
