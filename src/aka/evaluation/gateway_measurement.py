@@ -13,11 +13,21 @@ from .transport_results import (
     _public_numerical_result_line, _hydrate_abba_result_lines,
     TEST_RESULT_PREFIX, ABBA_RESULT_PREFIX, NUMERICAL_RESULT_PREFIX,
 )
-from .shapes import request_shape_ids, batch_shape_ids, shape_batch_request
+from aka.contracts.evaluation import (
+    DEFAULT_PERFORMANCE_TIMEOUT,
+    MAX_TYPED_GATEWAY_JOB_TIMEOUT,
+)
+from .shapes import (
+    request_shape_ids,
+    batch_shape_ids,
+    effective_shape_batch_size,
+    shape_batch_request,
+    shape_request_timeout,
+)
 
 
 class GatewayMeasurement:
-    def __init__(self, request, *, workspace, hardware, private, batch_size, profiling=False, baseline=None):
+    def __init__(self, request, *, workspace, hardware, private, batch_size, profiling=False, baseline=None, auto_coalesce=True):
         if not profiling:
             from .measurement_policy import agate_managed_clocks
             request = agate_managed_clocks(request)
@@ -28,13 +38,66 @@ class GatewayMeasurement:
         self.private = private
         self.profiling = profiling
         self.shape_ids = request_shape_ids(request)
+        raw_timeout = (request.get("options") or {}).get("timeout_s")
+        self._base_timeout = raw_timeout if type(raw_timeout) is int and raw_timeout > 0 else None
+        raw_perf = (request.get("runner_overrides") or {}).get("perf_timeout_s")
+        if isinstance(raw_perf, (int, float)) and not isinstance(raw_perf, bool) and raw_perf > 0:
+            import math
+            self._perf_timeout = math.ceil(raw_perf)
+        else:
+            self._perf_timeout = DEFAULT_PERFORMANCE_TIMEOUT
+        self._is_abba = bool(request.get("abba"))
+        effective_batch = batch_size
+        if (
+            not profiling
+            and self._base_timeout is not None
+            and self._base_timeout <= MAX_TYPED_GATEWAY_JOB_TIMEOUT
+        ):
+            requested_batch = (
+                len(self.shape_ids)
+                if auto_coalesce and self.uses_auto_sharding and self.shape_ids
+                else batch_size
+            )
+            effective_batch = effective_shape_batch_size(
+                self._base_timeout,
+                requested_batch,
+                0,
+                performance_timeout=self._perf_timeout,
+            )
         self.batches = ([self.shape_ids] if profiling
-                        else batch_shape_ids(self.shape_ids, batch_size))
+                        else batch_shape_ids(self.shape_ids, effective_batch))
+
+    @property
+    def uses_auto_sharding(self) -> bool:
+        """True when ordinary Evaluate delegates multi-GPU sharding to Agate."""
+        if self.profiling or self._is_abba:
+            return False
+        options = self.request.get("options") or {}
+        shape_shards = options.get("shape_shards")
+        if shape_shards is None:
+            return True
+        return type(shape_shards) is int and shape_shards > 1
 
     def request_for(self, index):
         if self.profiling:
             return self.request
-        return shape_batch_request(self.request, self.batches[index])
+        batch = self.batches[index]
+        timeout_s = None
+        if self._base_timeout is not None and len(batch) > 1:
+            timeout_s = min(
+                MAX_TYPED_GATEWAY_JOB_TIMEOUT,
+                shape_request_timeout(
+                    self._base_timeout,
+                    len(batch),
+                    performance_timeout=self._perf_timeout,
+                ),
+            )
+        return shape_batch_request(
+            self.request,
+            batch,
+            timeout_s=timeout_s,
+            shape_shards=1 if self._is_abba else None,
+        )
 
     def reference_content(self, index):
         return _shape_batch_reference(self.request_for(index)["reference"])

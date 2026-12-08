@@ -551,11 +551,13 @@ class LongHorizonCampaign:
                         if continuing_session_id
                         else "optimization"
                     ),
+                    check_environment=self.base_campaign._supervisor_runtime.raise_if_gateway_outage,
                     **main_adapter.session_execution_policy(self.base_campaign),
                 )
             # Also persist before verification: a GPU outage there must not
             # discard the coding session's usage. Receipt replay is harmless.
             store.record_usage(state, usage_receipt, result.tokens)
+            self.base_campaign._supervisor_runtime.raise_if_gateway_outage()
             status = _session_terminal_status(result)
             violation = ""
             if result.exit_status != 0 or result.timed_out:

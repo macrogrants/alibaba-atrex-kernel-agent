@@ -16,6 +16,13 @@ PPU_FRAMEWORKS = ("Triton", "Cuda", "TileLang")
 DEFAULT_FRAMEWORKS = ("Triton", "TileLang")
 
 
+PERFORMANCE_VENDOR_FRAMEWORKS: dict[str, str] = {
+    "amd": "FlyDSL",
+    "ppu": "TileLang",
+    "nvidia": "CuteDSL",
+}
+
+
 def _hardware_token(value: object) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
 
@@ -61,6 +68,11 @@ def supported_frameworks(platform: str, arch: str = "") -> tuple[str, ...]:
     if vendor == "ppu":
         return PPU_FRAMEWORKS
     return DEFAULT_FRAMEWORKS
+
+
+def performance_mode_framework(platform: str, arch: str = "") -> str:
+    """Return the vendor-pinned DSL for performance mode, or '' when vendor is unknown."""
+    return PERFORMANCE_VENDOR_FRAMEWORKS.get(hardware_vendor(platform, arch), "")
 
 
 def _workspace_slug(value: str) -> str:

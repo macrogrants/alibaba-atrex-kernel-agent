@@ -42,7 +42,7 @@ nearby checkout:
    do not default to Claude Code or Codex.
 5. **Optimization mode.** Present the following choices before asking the user to select one:
    - **Fast:** the Agent chooses any evaluator-supported DSL or mixture; explicitly declared reproducible libraries or prebuilt implementations may perform core computation. Use it for the fastest path to a working/high-performance result when external implementation reuse is acceptable.
-   - **Performance:** the Agent chooses the DSL using expertise and measurements, but the final core computation must be self-authored; prebuilt or third-party core compute is not allowed. Use it to pursue strong performance without pinning a DSL.
+   - **Performance:** the final core computation must be self-authored (prebuilt or third-party core compute is not allowed), and the DSL is automatically pinned by GPU vendor (AMD -> `FlyDSL`, PPU -> `TileLang`, NVIDIA -> `CuteDSL`; unknown hardware leaves DSL selection open). Do not pass `--framework` in Performance mode (launch rejects it; use Ultra to choose a custom DSL).
    - **Ultra:** the final core computation must be self-authored and one user-selected DSL is mandatory and enforced, such as `Cuda`, `Triton`, or `CuteDSL`. If the user selects Ultra, also require the DSL; refuse launch when it is missing.
    Every new launch must pass the selected `--optimization-mode` explicitly. Never treat the CLI's
    `fast` fallback as user intent.
@@ -261,7 +261,7 @@ Resolve before launch:
 - matching checkout and installed wheels;
 - supported problem input;
 - logical platform and any distinct Agate worker alias;
-- explicit framework for Ultra, or intentional Agent-selected DSL for Fast/Performance;
+- explicit framework for Ultra, omitted `--framework` for Performance (auto-pinned by vendor for AMD/PPU/NVIDIA; open DSL for unknown hardware), or open DSL for Fast;
 - authenticated Agent and user-confirmed Agate AK/SK injection;
 - explicit `none` or validated optional reference directories, with the native-write warning;
 - mode, Shape visibility and candidate layout;
@@ -271,7 +271,7 @@ Do not print credentials. Preserve uncommitted user changes before syncing or in
 
 ## Runtime evaluation defaults
 
-For standard Evaluate and explicit ABBA, current Light batches at most 10 Shapes per outer Ray Data request and sets `shape_shards=1`. Standard Evaluate and ABBA retain the complete operator bundle and select each batch with native `options.shape_ids`; neither rewrites the reference into a batch-local problem. Light uses 10 warmups, 20 timing iterations, deterministic correctness cases, and best-effort `lock_clocks=true` without a fixed MHz. Runtime reports measured per-Shape latency, geometric mean latency and arithmetic mean latency after all batches are merged. Accepted-submission winners minimize geometric mean latency; Runtime does not derive reference-relative speedups or normalization scores.
+For standard Evaluate and explicit ABBA, current Light batches at most 10 Shapes per outer Ray Data request (scaling per-batch `timeout_s` with batch size under Agate's 10,800 s typed-job limit). Standard Evaluate omits `shape_shards` by default so Agate can auto-shard across workers, while explicit ABBA sets `shape_shards=1` so baseline and candidate share one GPU allocation. Standard Evaluate and ABBA retain the complete operator bundle and select each batch with native `options.shape_ids`; neither rewrites the reference into a batch-local problem. Light uses 10 warmups, 20 timing iterations, deterministic correctness cases, and best-effort `lock_clocks=true` without a fixed MHz. Runtime reports measured per-Shape latency, geometric mean latency and arithmetic mean latency after all batches are merged. Accepted-submission winners minimize geometric mean latency; Runtime does not derive reference-relative speedups or normalization scores.
 
 Use Runtime tool help for exact operation-specific Agate fields. Endpoint, credentials, source selection and other authority-bearing options remain Supervisor-owned.
 

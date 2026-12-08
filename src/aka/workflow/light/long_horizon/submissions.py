@@ -226,6 +226,34 @@ def accepted_submission_kernel_ids(
     }
 
 
+def best_accepted_submission(
+    root: Path,
+    *,
+    lineage: str | None = None,
+) -> tuple[float, str, str] | None:
+    """Return ``(best_latency_us, commit_id, submission_id)`` among accepted submissions."""
+    import math
+
+    best: tuple[float, str, str] | None = None
+    for value in submissions(root, lineage=lineage):
+        if value.get("accepted") is not True:
+            continue
+        evidence = value.get("evaluation_evidence")
+        if not isinstance(evidence, Mapping) or evidence.get("status") != "passed":
+            continue
+        latency = evidence.get("latency_us_geomean")
+        if (
+            type(latency) not in (int, float)
+            or not math.isfinite(float(latency))
+            or float(latency) <= 0.0
+        ):
+            continue
+        cand = (float(latency), str(value["kernel_commit_id"]), str(value["submission_id"]))
+        if best is None or cand[0] < best[0]:
+            best = cand
+    return best
+
+
 def migrate_legacy_journals(
     journals_root: Path,
     submissions_root: Path,

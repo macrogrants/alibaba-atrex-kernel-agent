@@ -39,7 +39,11 @@ from aka.execution.recovery import (
     EnvironmentUnavailable,
     environment_state_file,
 )
-from aka.workflow.light.orchestration.hardware import hardware_vendor, kernel_is_gluon
+from aka.workflow.light.orchestration.hardware import (
+    hardware_vendor,
+    kernel_is_gluon,
+    performance_mode_framework,
+)
 from aka.workflow.light.measurement_policy import SHAPE_BATCH_SIZE
 from aka.agent.execution.dependency_policy import DEPENDENCY_GUARD_ENV
 from aka.contracts.evaluation import DEFAULT_EVALUATION_STEP_TIMEOUT
@@ -164,8 +168,17 @@ class Campaign:
     def __post_init__(self) -> None:
         if type(self.specify_dsl) is not bool:
             raise TypeError("specify_dsl must be a boolean")
-        if self.optimization_mode in {"fast", "performance"}:
+        if self.optimization_mode == "fast":
             self.specify_dsl = False
+        elif self.optimization_mode == "performance":
+            if self.framework.strip():
+                raise ValueError(
+                    "performance mode selects the DSL automatically from hardware; "
+                    "omit --framework or use --optimization-mode ultra to specify a DSL"
+                )
+            resolved = performance_mode_framework(self.platform, self.arch)
+            self.framework = resolved
+            self.specify_dsl = bool(resolved)
         elif self.optimization_mode == "ultra":
             if not self.specify_dsl or not self.framework.strip():
                 raise ValueError(
@@ -212,19 +225,35 @@ class Campaign:
         )
         if policy == "fast":
             return "- Final-source DSL: Agent-selected from evaluator-supported implementations."
-        if policy == "performance":
-            return (
-                "- Final-source DSL: Agent-selected using the supplied expert guidance and "
-                "measurement evidence; recommendations are not hard submission constraints."
-            )
         if requires_explicit_dsl(
             self.optimization_mode,
             specify_dsl=self.specify_dsl,
         ):
+            from aka.resources.bundles import dsl_bundle_info
+
+            dsl_info = dsl_bundle_info(self.framework)
+            guide_hint = (
+                f" Read `{dsl_info[1]}` and query `--kind env -- --frameworks` / `--sources` "
+                "before writing kernels so your code matches the remote worker's installed version."
+                if dsl_info is not None
+                else ""
+            )
+            if policy == "performance":
+                return (
+                    f"- Required final candidate DSL (auto-selected for `{self.platform}`): "
+                    f"`{self.framework}`.{guide_hint} Development probes and temporary prototypes may use "
+                    "any language or DSL; they must not remain in the submitted Kernel source "
+                    "tree or runtime compute path unless compliant."
+                )
             return (
-                f"- Required final candidate DSL: `{self.framework}`. Development probes and "
+                f"- Required final candidate DSL: `{self.framework}`.{guide_hint} Development probes and "
                 "temporary prototypes may use any language or DSL; they must not remain in the "
                 "submitted Kernel source tree or runtime compute path unless compliant."
+            )
+        if policy == "performance":
+            return (
+                "- Final-source DSL: Unknown hardware vendor — Agent-selected using the supplied "
+                "expert guidance and measurement evidence; recommendations are not hard submission constraints."
             )
         return ""
 
@@ -409,9 +438,27 @@ class Campaign:
     def reference_knowledge_prompt(self) -> str:
         if not self.agent_reference_paths:
             return ""
-        entries = "\n".join(
-            f"- `references/{name}/`" for name, _ in self.agent_reference_paths
-        )
+        from aka.workflow.light.dsl_sources import read_dsl_source_metadata
+
+        lines = []
+        for name, configured in self.agent_reference_paths:
+            meta = read_dsl_source_metadata(Path(configured))
+            if meta:
+                pkg = meta.get("package") or name
+                version = meta.get("version") or meta.get("ref") or ""
+                examples = meta.get("examples") or []
+                example_hint = (
+                    "; examples: " + ", ".join(f"`references/{name}/{item}`" for item in examples)
+                    if examples
+                    else ""
+                )
+                lines.append(
+                    f"- `references/{name}/` (version-matched `{pkg}` `{version}` source{example_hint}; "
+                    "read this locally for exact API signatures and idioms before running GPU API probes)"
+                )
+            else:
+                lines.append(f"- `references/{name}/`")
+        entries = "\n".join(lines)
         access = (
             "These Supervisor-mounted directories are read-only engineering references. "
             if self.agent_sandbox == "bwrap"
@@ -451,6 +498,7 @@ class Campaign:
             atrex_bench_root=Path(self.atrex_bench_root).resolve() if self.atrex_bench_root else None,
             wiki_profile_root=self.workspace / ".gpu_wiki_profile", task_id=self.campaign_name,
             optimization_mode=self.optimization_mode,
+            min_improvement_pct=self.min_improvement_pct,
             workspace_policy=workspace_policy_block(
                 self.optimization_mode,
                 self.framework,
@@ -1586,8 +1634,9 @@ class Campaign:
             self.sandbox_url,
             self.sandbox_ssh,
         )
+        from aka.contracts.agate_tools import DEFAULT_AGATE_TOOLS
         tools = getattr(getattr(getattr(self, "request", None), "runtime", None),
-                        "agate_tools", ("env", "evaluate", "command"))
+                        "agate_tools", DEFAULT_AGATE_TOOLS)
         from aka.contracts.runtime_tools import runtime_tools
         available = runtime_tools(tools, research_modules=self.research_modules,
                                   submissions=True, wiki=self.tool_runtime.wiki)

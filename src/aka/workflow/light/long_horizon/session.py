@@ -188,6 +188,7 @@ class LongSessionRunner:
         stage_name: str = "Episode",
         completion_instruction: str = EPISODE_COMPLETION_INSTRUCTION,
         initial_purpose: str = "optimization",
+        check_environment: Callable[[], None] | None = None,
     ) -> SessionResult:
         if (type(output_limit_recovery_retries) is not int
                 or not 0 <= output_limit_recovery_retries <= 10):
@@ -396,6 +397,8 @@ class LongSessionRunner:
                 # Even an interrupted candidate has consumed real model tokens.
                 # Account first, then stop without consuming an episode outcome.
                 raise_if_environment_blocked()
+                if check_environment is not None:
+                    check_environment()
                 timed_out = turn_timed_out
                 completion_diagnosis = ""
                 if failure_kind == "rate_limit" and not timed_out:

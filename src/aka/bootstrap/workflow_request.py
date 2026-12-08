@@ -31,7 +31,7 @@ def register_request_options(parser):
             elif field.name == "agate_tools":
                 from aka.contracts.agate_tools import AGATE_TOOLS
                 options.update(nargs="+", choices=(*AGATE_TOOLS, "all"),
-                    help="Agent-visible Agate Runtime tools (default: env evaluate command); all enables every kind. Wiki/research/submission tools are independent.")
+                    help="Agent-visible Agate Runtime tools (default: env evaluate command check profile disassemble); all also enables dev. Wiki/research/submission tools are independent.")
             elif annotation is bool:
                 options["action"] = argparse.BooleanOptionalAction
             elif annotation in (str, int, float):

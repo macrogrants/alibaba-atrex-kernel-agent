@@ -1127,6 +1127,35 @@ def _kernel_submission_result(
             "full Evaluate for that exact commit, then revise this Submission by supplying "
             "its submission_id with the repaired kernel_commit_id."
         )
+    elif evidence_status == "not_improved":
+        status = "rejected"
+        cand_us = (
+            evaluation_evidence.get("latency_us_geomean")
+            if isinstance(evaluation_evidence, Mapping)
+            else None
+        )
+        best_us = (
+            evaluation_evidence.get("best_accepted_latency_us_geomean")
+            if isinstance(evaluation_evidence, Mapping)
+            else None
+        )
+        best_commit = str(
+            evaluation_evidence.get("best_accepted_commit_id", "")
+            if isinstance(evaluation_evidence, Mapping)
+            else ""
+        )[:8]
+        if isinstance(cand_us, (int, float)) and isinstance(best_us, (int, float)):
+            runtime_action = (
+                f"The evaluated commit ({float(cand_us):.3f} us) did not improve over the "
+                f"best accepted submission ({float(best_us):.3f} us, commit {best_commit}). "
+                "Do not resubmit regressions or non-improving commits; continue optimizing "
+                "from the best accepted commit."
+            )
+        else:
+            runtime_action = (
+                "The evaluated commit did not improve over the best accepted submission. "
+                "Continue optimizing from the best accepted commit."
+            )
     elif evidence_status == "failed":
         status = "rejected"
         if (
@@ -4208,12 +4237,16 @@ class SupervisorJournalService:
     def observe_measurement(self, agent_result: Mapping[str, object]) -> None:
         """Checkpoint a Kernel-bound operation in the current lineage.
 
-        Gateway Records remain the measurement truth. This projection records
-        only which committed source was most recently measured and which source
-        most recently passed Evaluate. ABBA has two source identities and
-        deliberately does not move the single working-HEAD pointer. Passing
-        Evaluate evidence remains in MeasurementStore; it enters the Pareto
-        frontier and winner set only after an accepted submit-kernel review.
+        Gateway Records remain the measurement truth. Every observed record ID
+        is appended to ``gateway_record_ids`` for auditability, while
+        ``working_kernel_id`` advances only when the measurement completed
+        (``status == "completed"``) so failed, timed-out, or interrupted runs
+        never move the lineage working HEAD onto unmeasured source.
+        ``last_correct_kernel_id`` advances only on a completed passing
+        Evaluate. ABBA has two source identities and deliberately does not move
+        the single working-HEAD pointer. Passing Evaluate evidence remains in
+        MeasurementStore; it enters the Pareto frontier and winner set only
+        after an accepted submit-kernel review.
         """
         kernel_commit_id = agent_result.get("kernel_commit_id")
         record_id = agent_result.get("gateway_record_id")
@@ -4241,12 +4274,13 @@ class SupervisorJournalService:
             or KERNEL_RECORD_ID_RE.fullmatch(kernel_commit_id) is None
         ):
             return
-        payload: dict[str, object] = {"working_kernel_id": kernel_commit_id}
         result = agent_result.get("result")
         result = result if isinstance(result, Mapping) else {}
+        if agent_result.get("status") != "completed":
+            return
+        payload: dict[str, object] = {"working_kernel_id": kernel_commit_id}
         passing_evaluate = (
             agent_result.get("operation") == "evaluate"
-            and agent_result.get("status") == "completed"
             and result.get("correct") is True
         )
         if passing_evaluate:

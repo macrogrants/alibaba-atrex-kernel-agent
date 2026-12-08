@@ -329,6 +329,7 @@ def _optimizer_result_from_eval(
                 if rel_diff is not None:
                     max_rel = max(max_rel, rel_diff)
 
+    correctness_pass = not failures
     latency_by_shape: dict[str, float] = {}
     if require_performance:
         performance_status = passed.get("performance")
@@ -339,6 +340,7 @@ def _optimizer_result_from_eval(
         performance_shapes = (
             performance_shapes if isinstance(performance_shapes, dict) else {}
         )
+        seen_perf_diag: set[str] = set()
         for shape_id in shape_ids:
             status = performance_status.get(shape_id)
             status = status if isinstance(status, dict) else {}
@@ -353,11 +355,22 @@ def _optimizer_result_from_eval(
                 if value is not None and value > 0.0:
                     sample_ms.append(value)
             if status.get("status") == "failed" or shape_result.get("error") is not None or not sample_ms:
-                failures.append(
-                    f"sid={shape_id}: performance "
-                    + str(shape_result.get("error") or status.get("reason")
-                          or ("failed" if status.get("status") == "failed" else "has no valid samples"))
+                perf_reason = str(
+                    shape_result.get("error")
+                    or status.get("reason")
+                    or ("failed" if status.get("status") == "failed" else "has no valid samples")
                 )
+                failures.append(f"sid={shape_id}: performance {perf_reason}")
+                diag_msg = _bounded_actionable_diagnostic(perf_reason)
+                if diag_msg and diag_msg not in seen_perf_diag:
+                    seen_perf_diag.add(diag_msg)
+                    actionable_diagnostics.append(
+                        {
+                            "stage": "performance",
+                            "shape_id": shape_id,
+                            "message": diag_msg,
+                        }
+                    )
                 continue
             latency_by_shape[shape_id] = statistics.median(sample_ms) * 1000.0
 
@@ -375,6 +388,7 @@ def _optimizer_result_from_eval(
     arithmetic = sum(latencies) / len(latencies) if complete and latencies else 0.0
     result = {
         "all_pass": not failures,
+        "correctness_pass": correctness_pass,
         "failures": failures,
         "latency_us_geomean": geomean,
         "latency_us_arith_mean": arithmetic,
@@ -449,6 +463,10 @@ def _merge_optimizer_results(
     merged = {
         "all_pass": complete
         and all(result.get("all_pass") for result in results),
+        "correctness_pass": all(
+            result.get("correctness_pass", result.get("all_pass")) is True
+            for result in results
+        ),
         "failures": failures,
         "latency_us_geomean": (
             math.exp(sum(math.log(value) for value in latencies) / len(latencies))

@@ -48,8 +48,19 @@ class WorkflowSettings:
             raise ValueError(
                 f"unsupported optimization_mode: {self.optimization_mode!r}"
             )
-        if self.optimization_mode in {"fast", "performance"}:
+        if self.optimization_mode == "fast":
             object.__setattr__(self, "specify_dsl", False)
+        elif self.optimization_mode == "performance":
+            if self.framework.strip():
+                raise ValueError(
+                    "performance mode selects the DSL automatically from hardware; "
+                    "omit --framework or use --optimization-mode ultra to specify a DSL"
+                )
+            from aka.task.hardware import performance_mode_framework
+
+            resolved = performance_mode_framework(self.platform, self.arch)
+            object.__setattr__(self, "framework", "")
+            object.__setattr__(self, "specify_dsl", bool(resolved))
         elif self.optimization_mode == "ultra":
             if not self.specify_dsl or not self.framework.strip():
                 raise ValueError(
@@ -84,6 +95,17 @@ class WorkflowSettings:
         if type(self.expose_evaluator_shapes) is not bool:
             raise TypeError("expose_evaluator_shapes must be a boolean")
 
+    @property
+    def resolved_framework(self) -> str:
+        """Return the effective pinned DSL, or '' when DSL selection is open."""
+        if self.optimization_mode == "performance":
+            from aka.task.hardware import performance_mode_framework
+
+            return performance_mode_framework(self.platform, self.arch)
+        if self.optimization_mode == "ultra":
+            return self.framework.strip()
+        return ""
+
 
 @dataclass(frozen=True)
 class ProblemSource:
@@ -109,7 +131,7 @@ class CampaignRuntimeSettings:
     # Retained for decoding existing requests. Light only requests clock locking;
     # Agate selects the graphics frequency.
     gpu_clock_mhz: int | None = None
-    agate_tools: tuple[str, ...] = ("env", "evaluate", "command")
+    agate_tools: tuple[str, ...] = ("env", "evaluate", "command", "check", "profile", "disassemble")
 
     def __post_init__(self):
         from .agate_tools import normalize_agate_tools

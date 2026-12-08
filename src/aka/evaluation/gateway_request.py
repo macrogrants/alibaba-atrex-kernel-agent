@@ -109,6 +109,7 @@ def prepare_request(
     profile_level: str = "sol",
     counters: Iterable[str] = (),
     kernel_regex: str | None = None,
+    kernel_name: str | None = None,
     top_kernels: int | None = None,
     candidate_source: str | None = None,
     candidate_solution: dict | None = None,
@@ -239,6 +240,8 @@ def prepare_request(
             request["counters"] = list(counters)
         if kernel_regex:
             request["kernel_regex"] = kernel_regex
+        if kernel_name:
+            request["kernel_name"] = kernel_name
         if top_kernels is not None:
             request["top_kernels"] = top_kernels
     if kind == "run":

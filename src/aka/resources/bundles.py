@@ -37,9 +37,35 @@ _BUNDLES = {
         (("dsl-flydsl-0-3-4", "reference/dsl/flydsl/0.3.4",
           "reference/dsl/flydsl/0.3.4", "agent"),),
     ),
+    "tilelang": (
+        (),
+        (("dsl-tilelang", "reference/dsl/tilelang",
+          "reference/dsl/tilelang", "agent"),),
+    ),
+    "cutedsl": (
+        (),
+        (("dsl-cutedsl", "reference/dsl/cutedsl",
+          "reference/dsl/cutedsl", "agent"),),
+    ),
     "kernel-wiki": (("kernel-wiki",), ()),
     "profiling-analysis": (("ppu-acu-joint-profile", "autonomous-gpu-kernel-timeline"), ()),
 }
+
+
+_DSL_BUNDLES = {
+    "flydsl": ("flydsl-0.3.4", "reference/dsl/flydsl/0.3.4/guide.md"),
+    "tilelang": ("tilelang", "reference/dsl/tilelang/guide.md"),
+    "cutedsl": ("cutedsl", "reference/dsl/cutedsl/guide.md"),
+}
+
+
+def dsl_bundle_info(framework: str) -> tuple[str, str] | None:
+    """Return ``(bundle_name, workspace_guide_path)`` for a DSL with a packaged guide."""
+    if not framework or not framework.strip():
+        return None
+    from aka.task.source.inspection import framework_key
+
+    return _DSL_BUNDLES.get(framework_key(framework))
 
 
 def bundle_contributions(names):

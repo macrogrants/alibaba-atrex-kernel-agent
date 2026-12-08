@@ -72,12 +72,14 @@ Read this tool's help for optional capability queries.
 
 ```bash
 python3 tools/sandbox.py --kind profile --help
-python3 tools/sandbox.py --kind profile
+python3 tools/sandbox.py --kind profile --profile-shape-id SHAPE_ID --kernel-regex KERNEL_PREFIX
 ```
 
-Profiles the current Kernel with managed inputs. Use this tool's help for supported profilers,
-levels, counters and Shape selection. Counters and profiler classifications are diagnostic clues,
-not correctness evidence or proof of a causal mechanism.
+Profiles the current Kernel with managed inputs. Always pass options before `--`. Prefer specifying
+`--profile-shape-id` (or a single `--shape-id`) for a high-weight Shape and `--kernel-regex` matching
+your unique candidate kernel names so PyTorch setup/elementwise ops do not crowd out candidate kernels.
+Use this tool's help for supported profilers, levels, counters and Shape selection. Counters and
+profiler classifications are diagnostic clues, not correctness evidence or proof of a causal mechanism.
 
 ## dev
 

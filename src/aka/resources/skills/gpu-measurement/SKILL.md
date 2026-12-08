@@ -8,9 +8,10 @@ description: Discover and use the Campaign-enabled measurement tools through the
 Use `python3 tools/sandbox.py`; the Supervisor owns hardware, credentials, evaluator inputs,
 timeouts, retries, and result persistence. Local development and import/API inspection are allowed;
 use Runtime for target-GPU work and official measurements. Before submitting a `--kind command`
-GPU job to inspect installed DSL APIs, signatures, source code, or examples, check `env`
-(`observed.sources`) for version-matched source repository URLs and example roots, and read them
-locally when reachable from the workspace host instead of spending GPU jobs on static introspection.
+GPU job to inspect installed DSL APIs, signatures, source code, or examples, check any
+Supervisor-mounted source repository under `references/` first (and check `env`
+`observed.sources` for version-matched source repository URLs and example roots) and read them
+locally instead of spending GPU jobs on static introspection.
 When reading those local reference repositories in a long-horizon session, delegate the search to a
 read-only subagent (when available) or use narrow targeted slices, and carry back only concise API
 signatures, constraints, and minimal snippets so bulky reference files do not inflate main-session

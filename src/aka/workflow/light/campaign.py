@@ -21,7 +21,7 @@ class ManagedCampaign(Campaign):
             initial=problem.initial_source,
             name=request.name,
             framework=(
-                request.settings.framework
+                request.settings.resolved_framework
                 if request.settings.specify_dsl
                 else "Agent-selected supported GPU DSL"
             ),
@@ -61,7 +61,7 @@ class ManagedCampaign(Campaign):
         else:
             from aka.task.source.formats import task_selection
             system = task_selection(workflow.options.file_system,
-                framework=request.settings.framework, source_tree=options is not None)
+                framework=request.settings.resolved_framework, source_tree=options is not None)
         content = system.prepare_source(
             cls._source_request(request, problem),
             workflow.source,
@@ -170,7 +170,7 @@ class ManagedCampaign(Campaign):
         campaign.tool_runtime = ManagedRuntimeFactory(workflow, campaign)
         campaign._module_resources = runtime_resource_registry(campaign_root,
             agate_tools=request.runtime.agate_tools, wiki=workflow.options.wiki,
-            research_modules=campaign.research_modules)
+            research_modules=campaign.research_modules, framework=campaign.framework)
         campaign._prepared_initial_content = initial_content
         campaign._selected_initial_source = initial_source
         return campaign

@@ -31,14 +31,21 @@ def prepare_runtime(launch, problem):
             ssh_gpu=settings.ssh_gpu, health_command=settings.health_command,
             poll_interval=int(os.environ.get("ATREX_ENVIRONMENT_POLL_INTERVAL", "60")),
             runtime_health_command=runtime_health_command(sol=problem.initial_source.kind == "sol",
-                framework=launch.request.settings.framework))
+                framework=launch.request.settings.resolved_framework))
         raise_if_environment_blocked()
         check_ssh_environment(launch.workspace_base, hardware, settings.ssh, settings.ssh_init, settings.health_command)
     from aka.contracts.execution_environment import EnvironmentQuery
     from aka.execution.selection import execution_scope
     from aka.execution.binding import sandbox_executor
+    from .dsl_sources import resolve_dsl_reference_paths
     with execution_scope() as executor:
         bound = sandbox_executor(executor, hardware=hardware, timeout=launch.request.runtime.timeout)
         snapshot = bound.query_environment(EnvironmentQuery(hardware))
     arch = launch.request.settings.arch or str(snapshot.observed.get("arch") or "")
-    return arch, settings.ssh or settings.url or settings.profile or "selected execution"
+    dsl_refs = resolve_dsl_reference_paths(
+        snapshot,
+        launch.request.settings.resolved_framework,
+        launch.request.settings.agent_reference_paths,
+    )
+    endpoint = settings.ssh or settings.url or settings.profile or "selected execution"
+    return arch, endpoint, dsl_refs

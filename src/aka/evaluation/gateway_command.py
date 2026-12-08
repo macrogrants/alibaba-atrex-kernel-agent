@@ -186,13 +186,50 @@ class GatewayCommandEvaluator:
             steps = (step,)
             if measurement is not None and kind == "run":
                 from .measurement import gateway_identity
-                steps = tuple(replace(step, submission=json.dumps({**prepared, "request": measurement.request_for(index),
-                    "reference_files": {name: item.decode() for name, item in measurement.reference_content(index).items()}}, allow_nan=False).encode())
-                    for index in range(len(measurement.batches)))
-                identities = tuple(gateway_identity(measurement.request_for(index),
-                    {name: item.decode() for name, item in measurement.reference_content(index).items()}, kind,
-                    source_parameters=source_facts) for index in range(len(measurement.batches)))
-            return PreparedEvaluation(steps, min(4, len(steps)), {"command": command, "measurement": measurement,
+                planned_steps = []
+                planned_identities = []
+                for index in range(len(measurement.batches)):
+                    batch_request = measurement.request_for(index)
+                    reference_files = {
+                        name: item.decode()
+                        for name, item in measurement.reference_content(index).items()
+                    }
+                    batch_timeout = (batch_request.get("options") or {}).get("timeout_s")
+                    step_timeout = (
+                        batch_timeout
+                        if type(batch_timeout) is int and batch_timeout > 0
+                        else step.timeout
+                    )
+                    planned_steps.append(
+                        replace(
+                            step,
+                            timeout=step_timeout,
+                            submission=json.dumps(
+                                {
+                                    **prepared,
+                                    "request": batch_request,
+                                    "reference_files": reference_files,
+                                },
+                                allow_nan=False,
+                            ).encode(),
+                        )
+                    )
+                    planned_identities.append(
+                        gateway_identity(
+                            batch_request,
+                            reference_files,
+                            kind,
+                            source_parameters=source_facts,
+                        )
+                    )
+                steps = tuple(planned_steps)
+                identities = tuple(planned_identities)
+            max_parallelism = (
+                1
+                if measurement is not None and measurement.uses_auto_sharding
+                else min(4, len(steps))
+            )
+            return PreparedEvaluation(steps, max_parallelism, {"command": command, "measurement": measurement,
                 "kind": "same_allocation_abba" if command.operation == "same_allocation_abba" else kind, "private": private, "evaluator": False,
                 "task_content": content, "task_matches": task_matches},
                 measurement_identities=identities)
@@ -325,8 +362,10 @@ class GatewayCommandEvaluator:
                     **context.get("source_parameters", {})}),)
             return PreparedEvaluation((step,), 1, context,
                                       measurement_identities=identities)
-        if kind == "profile" and profile_level == "deep" and not (options.kernel_regex if options is not None else None):
-            raise ValueError("--profile-level deep requires --kernel-regex")
+        if kind == "profile" and profile_level == "deep" and not (
+            options is not None and (options.kernel_regex or options.kernel_name)
+        ):
+            raise ValueError("--profile-level deep requires --kernel-regex or --kernel-name")
         try:
             request = prepare_request(command.workspace, command.hardware, command.timeout, [f"{key}={value}" for key, value in explicit_environment.items()],
                 list(command.command), kind, reference_dir=reference, reference_content=reference_content, requirements=requirements,
@@ -334,7 +373,9 @@ class GatewayCommandEvaluator:
                 measurement_defaults=self.measurement_defaults,
                 profiler=options.profiler if options is not None else None, profile_level=profile_level,
                 counters=options.counters if options is not None else (),
-                kernel_regex=options.kernel_regex if options is not None else None, top_kernels=options.top_kernels if options is not None else None)
+                kernel_regex=options.kernel_regex if options is not None else None,
+                kernel_name=options.kernel_name if options is not None else None,
+                top_kernels=options.top_kernels if options is not None else None)
             if num_gpus > 1:
                 request["spec"]["num_gpus"] = num_gpus
         except (OSError, UnicodeDecodeError, ValueError) as error:
@@ -346,21 +387,34 @@ class GatewayCommandEvaluator:
                 raise
             return PreparedEvaluation((portable_inputs(replace(command, operation="dev", profile_options=None), self.evaluation_input, content, evaluator=evaluator, kind=kind, capabilities=capabilities),), 1, context)
         measurement = GatewayMeasurement(request, workspace=command.workspace, hardware=command.hardware,
-            private=private, batch_size=batch_size, profiling=kind == "profile", baseline=baseline)
+            private=private, batch_size=batch_size, profiling=kind == "profile", baseline=baseline,
+            auto_coalesce="ATREX_EVAL_SHAPE_BATCH_SIZE" not in environment)
         if not measurement.batches:
             raise ValueError("measurement requires at least one shape")
         context["measurement"] = measurement
         steps = []
         identities = []
         for index in range(len(measurement.batches)):
+            batch_request = measurement.request_for(index)
             reference_files = {name: value.decode("utf-8") for name, value in measurement.reference_content(index).items()}
             from .measurement import gateway_identity
-            identities.append(gateway_identity(measurement.request_for(index), reference_files, kind))
+            identities.append(gateway_identity(batch_request, reference_files, kind))
             submission = json.dumps({"schema_version": 1, "kind": kind,
-                "request": measurement.request_for(index), "reference_files": reference_files},
+                "request": batch_request, "reference_files": reference_files},
                 ensure_ascii=False, allow_nan=False).encode("utf-8")
-            steps.append(replace(command, operation=kind, submission=submission, artifacts=(), profile_options=None))
-        return PreparedEvaluation(tuple(steps), 1 if environment.get('ATREX_SANDBOX_SSH') else min(4, len(steps)), context,
+            batch_timeout = (batch_request.get("options") or {}).get("timeout_s")
+            step_timeout = (
+                batch_timeout
+                if type(batch_timeout) is int and batch_timeout > 0
+                else command.timeout
+            )
+            steps.append(replace(command, operation=kind, timeout=step_timeout, submission=submission, artifacts=(), profile_options=None))
+        max_parallelism = (
+            1
+            if environment.get("ATREX_SANDBOX_SSH") or measurement.uses_auto_sharding
+            else min(4, len(steps))
+        )
+        return PreparedEvaluation(tuple(steps), max_parallelism, context,
             fallback_steps=() if nondefault_profile(command.profile_options) or (self.evaluation_input is not None and (capabilities is None or not capabilities.prepared_inputs)) else
                 (portable_inputs(replace(command, operation="dev", submission=None, profile_options=None), self.evaluation_input, content, evaluator=evaluator, kind=kind, capabilities=capabilities),),
             measurement_identities=tuple(identities))

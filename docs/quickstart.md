@@ -186,11 +186,13 @@ The three policies own DSL selection directly:
 | Policy | Required arguments | Result |
 | --- | --- | --- |
 | Fast | `--optimization-mode fast` | Agent-selected DSL; declared reproducible compute libraries allowed |
-| Performance | `--optimization-mode performance` | Agent-selected DSL guided by expertise; self-authored core compute required |
+| Performance | `--optimization-mode performance` | Self-authored core compute; DSL auto-pinned by GPU vendor (AMD -> `FlyDSL`, PPU -> `TileLang`, NVIDIA -> `CuteDSL`), open DSL for unknown hardware; rejects `--framework` |
 | Ultra | `--optimization-mode ultra --framework Cuda` | Configured DSL enforced; self-authored core compute required |
 
-Fast and Performance use an open-DSL campaign. Ultra rejects a missing framework
-before workspace creation. Only these three policy names are accepted.
+Fast uses an open-DSL campaign. Performance resolves and pins the DSL from hardware for known
+vendors (AMD, PPU, NVIDIA), remains open-DSL for unknown hardware, and rejects explicit
+`--framework`. Ultra rejects a missing framework before workspace creation. Only these three
+policy names are accepted.
 
 The first optimization segment starts directly from the initial source, and the same persistent Agent
 Session may perform framework bring-up, correctness work, diagnostics and optimization before or

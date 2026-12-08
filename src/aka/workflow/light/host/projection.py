@@ -288,6 +288,13 @@ def _agent_profile_kernel(raw: dict[str, Any], *, total_duration_us: float) -> d
         projected["duration_us"] = duration_us
         if total_duration_us > 0.0:
             projected["duration_share_pct"] = duration_us * 100.0 / total_duration_us
+    instances = raw.get("instances")
+    if type(instances) is int and instances >= 1:
+        projected["instances"] = instances
+    for field in ("total_us", "avg_us", "time_pct"):
+        value = _finite_number(raw.get(field))
+        if value is not None and value >= 0.0:
+            projected[field] = value
 
     aliases = {
         "mem_sol_pct": "memory_sol_pct",
@@ -322,14 +329,40 @@ def _agent_profile_kernel(raw: dict[str, Any], *, total_duration_us: float) -> d
     if isinstance(traffic, dict):
         projected_traffic = {}
         for key in (
-            "dram_bytes", "dram_bytes_read", "dram_bytes_write", "l2_bytes",
-            "duration_ns", "achieved_dram_gbps",
+            "dram_bytes", "dram_bytes_read", "dram_bytes_write", "l2_bytes", "llc_bytes",
+            "duration_ns", "achieved_dram_gbps", "achieved_memory_gbps",
         ):
             value = _finite_number(traffic.get(key))
             if value is not None and value >= 0:
                 projected_traffic[key] = traffic[key]
         if projected_traffic:
             projected["traffic"] = projected_traffic
+
+    for section, limit in (("pipes", 24), ("stalls", 16)):
+        bag = raw.get(section)
+        if isinstance(bag, dict):
+            projected_bag: dict[str, object] = {}
+            for key, value in list(bag.items())[:limit]:
+                num = _finite_number(value)
+                if num is not None:
+                    projected_bag[bounded_text(str(key), 128)] = num
+            if projected_bag:
+                projected[section] = projected_bag
+
+    resources = raw.get("resources")
+    if isinstance(resources, dict):
+        projected_resources: dict[str, object] = {}
+        for key, value in list(resources.items())[:20]:
+            if isinstance(value, str) and value:
+                projected_resources[bounded_text(str(key), 128)] = bounded_text(value, 128)
+            else:
+                num = _finite_number(value)
+                if num is not None:
+                    projected_resources[bounded_text(str(key), 128)] = (
+                        int(value) if type(value) is int else num
+                    )
+        if projected_resources:
+            projected["resources"] = projected_resources
 
     bound = raw.get("bound")
     if isinstance(bound, str) and bound:
@@ -401,12 +434,18 @@ def profile_result(result: dict[str, Any], *, generalized: bool = False) -> dict
     projected_kernels = [kernel for kernel in projected_kernels if kernel]
 
     projected: dict[str, Any] = {}
-    for key in ("status", "passed", "shape_id", "profile_level", "level", "profiler"):
+    for key in (
+        "status", "passed", "shape_id", "profile_level", "level", "profiler",
+        "forward_e2e_us", "gpu_kernel_sum_us", "host_overhead_us", "host_overhead_pct",
+    ):
         value = result.get(key)
         if isinstance(value, (bool, str, int, float)) and not (
             isinstance(value, float) and not math.isfinite(value)
         ):
             projected[key] = bounded_text(value, 256) if isinstance(value, str) else value
+    host_warning = result.get("host_overhead_warning")
+    if isinstance(host_warning, str) and host_warning and not generalized:
+        projected["host_overhead_warning"] = bounded_text(host_warning, 512)
     exit_code = result.get("exit_code")
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
         projected["exit_code"] = exit_code
@@ -461,6 +500,30 @@ def profile_result(result: dict[str, Any], *, generalized: bool = False) -> dict
     projected["kernels"] = projected_kernels
     if kernel_count > len(projected_kernels):
         projected["kernels_omitted"] = kernel_count - len(projected_kernels)
+    if not generalized and projected_kernels and not projected.get("error"):
+        level_value = str(projected.get("level") or projected.get("profile_level") or "").lower()
+        top_name = str(projected.get("dominant_kernel") or projected_kernels[0].get("name") or "")
+        top_kernel = next(
+            (k for k in projected_kernels if str(k.get("name") or "") == top_name),
+            projected_kernels[0],
+        )
+        shape_hint = (
+            f" --profile-shape-id {projected['shape_id']}"
+            if projected.get("shape_id") is not None else ""
+        )
+        if level_value == "survey" and top_name:
+            projected["next_profile_hint"] = bounded_text(
+                "Survey only measures kernel durations without hardware utilization counters. "
+                f"Follow up with --kind profile --profile-level sol{shape_hint} --kernel-name {top_name} "
+                "to inspect pipes (aiu_pct/tensor_pct/falu_pct), traffic (achieved_dram_gbps), and resources.",
+                512,
+            )
+        elif level_value == "sol" and top_name and not top_kernel.get("stalls"):
+            projected["next_profile_hint"] = bounded_text(
+                "To inspect warp stall causes and memory coalescing for the hottest kernel, "
+                f"run --kind profile --profile-level deep{shape_hint} --kernel-name {top_name}.",
+                512,
+            )
     # Text is exported on the worker, never decoded using local ncu_report.
     # Hidden-Shape projections retain their existing metric-only boundary.
     exports = result.get("exports")
@@ -726,7 +789,7 @@ def _positive_number(value: object) -> float | None:
 
 
 def evaluation(result: dict) -> dict:
-    keys = {"all_pass", "latency_us_geomean", "latency_us_arith_mean",
+    keys = {"all_pass", "correctness_pass", "latency_us_geomean", "latency_us_arith_mean",
             "max_abs_err", "max_rel_err",
             "shape_ids_are_opaque", "hidden_case_details", "mode", "n_shapes",
             "correctness_passed", "correctness_total", "kernel_sha256"}
@@ -734,7 +797,12 @@ def evaluation(result: dict) -> dict:
              if key in keys and (item is None or isinstance(item, (str, int, float, bool)))
              and (not isinstance(item, float) or math.isfinite(item))}
     if isinstance(result.get("all_pass"), bool):
-        value["correctness"] = correctness_summary(result, passed=result["all_pass"])
+        correctness_passed = (
+            result["correctness_pass"]
+            if isinstance(result.get("correctness_pass"), bool)
+            else result["all_pass"]
+        )
+        value["correctness"] = correctness_summary(result, passed=correctness_passed)
     # SOL-ExecBench names full-workload coverage ``passed``/``total``. Normalize
     # those public scalar counts to the same contract as typed Atrex-Bench
     # without exposing the evaluator's richer internal payload.

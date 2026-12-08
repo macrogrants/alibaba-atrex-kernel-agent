@@ -14,11 +14,13 @@ def register_measurement_options(parser):
     parser.add_argument("--profiler", choices=("ncu", "nsys", "rocprofv3", "acu"), default=None)
     parser.add_argument("--profile-counter", action="append", default=[], metavar="METRIC")
     parser.add_argument("--kernel-regex", default=None)
+    parser.add_argument("--kernel-name", default=None)
     parser.add_argument("--top-kernels", type=int, default=None)
 
 
 def prepare_command(command, *, environment_items=(), shape_batch_size=None,
-                    profile_level="sol", profiler=None, profile_counter=(), kernel_regex=None, top_kernels=None):
+                    profile_level="sol", profiler=None, profile_counter=(), kernel_regex=None,
+                    kernel_name=None, top_kernels=None):
     """Convert explicit CLI options into the existing public command contract."""
     kind = requested_operation(command.operation, list(command.command))
     if command.profile_options is not None and kind != "profile":
@@ -26,10 +28,11 @@ def prepare_command(command, *, environment_items=(), shape_batch_size=None,
     from aka.contracts.execution import ProfileOptions
     options = command.profile_options
     selected = ProfileOptions(level=profile_level, profiler=profiler, counters=tuple(profile_counter),
-                              kernel_regex=kernel_regex, top_kernels=top_kernels)
+                              kernel_regex=kernel_regex, top_kernels=top_kernels, kernel_name=kernel_name)
     if kind == "profile" and options is None:
         options = selected
-    elif kind != "profile" and (profile_level != "sol" or profiler is not None or profile_counter or kernel_regex is not None or top_kernels is not None):
+    elif kind != "profile" and (profile_level != "sol" or profiler is not None or profile_counter
+                                or kernel_regex is not None or kernel_name is not None or top_kernels is not None):
         raise UnsupportedExecution("profile options require a profile command")
     environment = legacy_command_environment(command.environment, environment_items)
     if shape_batch_size is not None:

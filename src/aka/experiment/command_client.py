@@ -176,10 +176,10 @@ def main(argv=None):
     operation = "preflight" if args.preflight else requested_operation(args.kind, list(command))
     profile = None
     if (args.profile_level != "sol" or args.profiler is not None or args.profile_counter
-            or args.kernel_regex is not None or args.top_kernels is not None):
+            or args.kernel_regex is not None or args.kernel_name is not None or args.top_kernels is not None):
         if operation != "profile":
             parser.error("Profile options require a profile command")
-        profile = ProfileOptions(args.profile_level, args.profiler, tuple(args.profile_counter), args.kernel_regex, args.top_kernels)
+        profile = ProfileOptions(args.profile_level, args.profiler, tuple(args.profile_counter), args.kernel_regex, args.top_kernels, args.kernel_name)
     byte_limit = args.max_output_file_bytes
     if byte_limit is None and args.max_output_file_mb != 512:
         byte_limit = args.max_output_file_mb * 1024 * 1024

@@ -45,7 +45,7 @@ Explain the modes as follows:
 | Mode | What the user is choosing |
 |---|---|
 | Fast | Agent-selected DSL; declared reproducible libraries or prebuilt implementations may perform core computation |
-| Performance | Agent-selected DSL; final core computation must be self-authored |
+| Performance | Hardware-pinned DSL (AMD -> `FlyDSL`, PPU -> `TileLang`, NVIDIA -> `CuteDSL`; unknown hardware remains open DSL) plus self-authored core computation; rejects explicit `--framework` |
 | Ultra | User-pinned DSL plus self-authored core computation; launch is invalid without the DSL |
 
 Explain the Agent boundary separately from optimization mode:
@@ -85,7 +85,7 @@ Resolve before launch:
 - supported Native Atrex-Bench or SOL input;
 - target platform, Agate route and optional distinct worker alias;
 - explicit Agent CLI and its existing authentication;
-- explicit framework for Ultra, or intentional Agent-selected DSL for Fast/Performance;
+- explicit framework for Ultra, omitted `--framework` for Performance (auto-pinned for AMD/PPU/NVIDIA; open DSL for unknown hardware), or Agent-selected DSL for Fast;
 - Fast, Performance or Ultra final-source policy;
 - Shape visibility and candidate layout;
 - durable workspace, search topology and budgets.

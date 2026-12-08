@@ -161,11 +161,16 @@ def input_scope(options: dict) -> str:
 
 def _metrics(raw: dict, *, verdict, mode="full", known=True) -> dict:
     value = latency_only_result(deepcopy(raw))
-    for key in (*IDENTITIES, "all_pass", "max_abs_err", "max_rel_err", "rel_err"):
+    for key in (*IDENTITIES, "all_pass", "correctness_pass", "max_abs_err", "max_rel_err", "rel_err"):
         value.pop(key, None)
+    correctness_verdict = (
+        raw["correctness_pass"]
+        if isinstance(raw.get("correctness_pass"), bool)
+        else verdict
+    )
     value["correct"] = verdict if known and isinstance(verdict, bool) else None
-    value["correctness"] = (correctness_summary(raw, passed=verdict)
-                            if known and isinstance(verdict, bool) else None)
+    value["correctness"] = (correctness_summary(raw, passed=correctness_verdict)
+                            if known and isinstance(correctness_verdict, bool) else None)
     shapes = raw.get("latency_us_by_shape")
     shapes = shapes if isinstance(shapes, dict) and mode != "correctness_only" else {}
     value["latency_us_by_shape"] = shapes

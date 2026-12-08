@@ -15,11 +15,11 @@ def canonical_submission_policy(mode: str, *, specify_dsl: bool = True) -> str:
 
 def dsl_policy(mode: str, *, specify_dsl: bool = True) -> str:
     policy = canonical_submission_policy(mode, specify_dsl=specify_dsl)
-    return {
-        "fast": "open",
-        "performance": "guided",
-        "ultra": "pinned",
-    }[policy]
+    if policy == "fast":
+        return "open"
+    if policy == "performance":
+        return "pinned" if specify_dsl else "guided"
+    return "pinned"
 
 
 def compute_policy(mode: str, *, specify_dsl: bool = True) -> str:
@@ -53,6 +53,6 @@ def review_fields(mode: str, *, specify_dsl: bool = True) -> tuple[str, ...]:
     )
     if policy == "fast":
         return ()
-    if policy == "performance":
-        return ("compute_provenance", *common)
-    return ("dsl_policy", "compute_provenance", *common)
+    if dsl_policy(policy, specify_dsl=specify_dsl) == "pinned":
+        return ("dsl_policy", "compute_provenance", *common)
+    return ("compute_provenance", *common)

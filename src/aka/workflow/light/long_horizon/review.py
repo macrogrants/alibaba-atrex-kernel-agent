@@ -13,8 +13,10 @@ def validate_light_production_review(
 ) -> tuple[list[str], str, dict[str, object]]:
     """Validate upstream schema v2, then apply Light's DSL applicability.
 
-    Fast never invokes this adapter. Performance projects only its applicable
-    entries, without rewriting Reviewer decisions. Ultra projects every entry.
+    Fast never invokes this adapter. Performance projects ``framework_compliance``
+    when ``dsl_policy`` is ``pinned`` (known hardware vendor) and omits it when
+    ``dsl_policy`` is ``guided`` (unknown hardware vendor), without rewriting
+    Reviewer decisions. Ultra always uses ``pinned`` and projects every entry.
     """
     if dsl_policy not in {"guided", "pinned"}:
         raise ValueError(

@@ -5,14 +5,29 @@ from aka.contracts.content import WorkspaceFile
 from aka.contracts.workspace import WorkspaceExclusion
 
 
-def runtime_resource_registry(campaign_root: Path, *, agate_tools, wiki: bool, research_modules=()):
+def runtime_resource_registry(
+    campaign_root: Path,
+    *,
+    agate_tools,
+    wiki: bool,
+    research_modules=(),
+    framework: str = "",
+):
     """Adapt shared contributions to Light's Agent-facing Runtime interface."""
+    from aka.resources.bundles import bundle_contributions, dsl_bundle_info
     from aka.resources.contributions import selected_resources
     from aka.resources.plugins import PluginRegistry
     from aka.resources.runtime_measurement import scoped_measurement_skill
     from aka.resources.runtime_research import scoped_research_skill
 
     resources, skills = selected_resources()
+    dsl_info = dsl_bundle_info(framework)
+    if dsl_info is not None:
+        dsl_resources, _ = bundle_contributions((dsl_info[0],))
+        existing_names = {item.name for item in resources}
+        extra = tuple(item for item in dsl_resources if item.name not in existing_names)
+        if extra:
+            resources = (*resources, *extra)
     # These are host/operator manuals, not the Session's callable interface.
     excluded = ("aka-execution", "atrex-gpu-gateway") + (() if wiki else ("kernel-wiki",))
     selected = []
@@ -73,18 +88,32 @@ def reference_knowledge_access(workspace: Path, references):
     return FilesystemAccess(tuple(mounts), read_only_paths=(workspace / "references",) if references else ())
 
 
-def agent_runtime_directive(agent_cli: str, *, is_ppu: bool = False, wiki: bool = True) -> str:
+def agent_runtime_directive(
+    agent_cli: str, *, is_ppu: bool = False, wiki: bool = True, framework: str = ""
+) -> str:
+    from aka.resources.bundles import dsl_bundle_info
+
     root = ".agents" if agent_cli in {"codex", "pi"} else ".qoder" if agent_cli == "qodercli" else ".claude"
     wiki_policy = "" if wiki else "GPU Wiki queries are disabled for this Campaign; use the supplied reference directories instead. "
+    dsl_info = dsl_bundle_info(framework)
+    guide_note = (
+        f"Read the bundled DSL reference `{dsl_info[1]}` before implementing or repairing "
+        "imports, lowering, or memory operations. "
+        if dsl_info is not None
+        else "For FlyDSL 0.3.4, read the selected shared reference "
+        "`reference/dsl/flydsl/0.3.4/guide.md` before implementing or repairing imports, "
+        "JIT/Context handling or memory operations. "
+    )
     return (f"- `{root}/skills/` contains the selected module Skills. "
             "Use `python3 tools/sandbox.py --help` to discover enabled Runtime tools. "
             "Read their supplied Skills for request schemas and examples. "
             + wiki_policy +
-            "Before choosing DSL imports, run `python3 tools/sandbox.py --kind env`. "
+            "Before choosing DSL imports, check any Supervisor-mounted DSL source repository under "
+            "`references/` and run `python3 tools/sandbox.py --kind env` "
+            "(with `-- --frameworks` and `--sources` when checking remote package versions). "
             "Its `task_worker_requirements` field lists the selected Task's per-Job dependency pins "
             "and API compatibility notes; these may differ from the base image or local Python. "
-            "For FlyDSL 0.3.4, read the selected shared reference "
-            "`reference/dsl/flydsl/0.3.4/guide.md` before implementing or repairing imports, "
-            "JIT/Context handling or memory operations. Match the Task's dependency version; "
-            "if the reference is absent or mismatched, record that fact and inspect the matching "
-            "version through the selected sandbox or pinned sources.")
+            + guide_note +
+            "Match the remote worker's installed dependency version rather than installing an "
+            "unmatched local package version; verify compilation and runtime behavior through "
+            "the selected sandbox.")

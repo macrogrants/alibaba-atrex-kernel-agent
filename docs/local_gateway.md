@@ -47,7 +47,9 @@ Clear inherited `ATREX_SANDBOX_PROFILE` and `ATREX_SANDBOX_SSH` first.
 The Light path uploads source archives and retains complete Atrex-Bench correctness
 and ABBA receipts. There is no separate Legacy workflow profile.
 
-Fast and Performance leave the DSL to the Agent; Ultra requires `--framework`.
+Fast leaves the DSL to the Agent; Performance auto-pins the DSL by GPU vendor (AMD -> `FlyDSL`,
+PPU -> `TileLang`, NVIDIA -> `CuteDSL`, open DSL for unknown hardware) and rejects `--framework`;
+Ultra requires `--framework`.
 Campaign paths include the selected mode (`_fast`, `_performance`, or `_ultra`).
 Parallel trajectories are an explicit search configuration, independent of this
 scheduler's worker count; their requests enter the same FIFO queue.

@@ -172,7 +172,7 @@ def run_cli(argv=None, *, prepare_command, run_command, preview_command, health_
         if not health:
             command = prepare_command(command, environment_items=tuple(args.env), shape_batch_size=args.shape_batch_size,
                 profile_level=args.profile_level, profiler=args.profiler, profile_counter=tuple(args.profile_counter),
-                kernel_regex=args.kernel_regex, top_kernels=args.top_kernels)
+                kernel_regex=args.kernel_regex, kernel_name=getattr(args, "kernel_name", None), top_kernels=args.top_kernels)
         with transport_arguments(_transport_options(args)):
             if args.dry_run and not health:
                 if preview_command(command, execution_capabilities=bound.capabilities):

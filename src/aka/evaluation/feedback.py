@@ -362,7 +362,12 @@ def optimizer_result_with_feedback(
         require_performance=require_performance,
         finalize_performance=finalize_performance,
     )
-    return {**result, "correctness": correctness_summary(payload, passed=result["all_pass"]),
+    correctness_passed = (
+        result["correctness_pass"]
+        if isinstance(result.get("correctness_pass"), bool)
+        else result["all_pass"]
+    )
+    return {**result, "correctness": correctness_summary(payload, passed=correctness_passed),
             **evaluation_feedback(payload, shape_ids)}
 
 
@@ -370,4 +375,9 @@ def merge_results_with_feedback(results, shape_ids, metadata, *, require_perform
     from .transport_results import _merge_optimizer_results as merge_optimizer_results
     from .correctness_summary import correctness_summary
     result = merge_optimizer_results(results, shape_ids, metadata, require_performance=require_performance)
-    return {**result, "correctness": correctness_summary(results, passed=result["all_pass"]), **merge_feedback(results)}
+    correctness_passed = (
+        result["correctness_pass"]
+        if isinstance(result.get("correctness_pass"), bool)
+        else result["all_pass"]
+    )
+    return {**result, "correctness": correctness_summary(results, passed=correctness_passed), **merge_feedback(results)}

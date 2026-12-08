@@ -87,6 +87,28 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
     from .gateway_request import prepare_request, _candidate_languages
     from .private_inputs import selected_content
     args = parse_tool_arguments(argv)
+    if args.kind == "evaluate" and args.command:
+        if args.command[0].startswith("-"):
+            raise ValueError(
+                f"evaluate options (such as {args.command[0]}) must be passed before '--'; "
+                "do not place flags after '--'"
+            )
+        raise ValueError(
+            "evaluate does not accept a custom shell command after '--'; "
+            "use '--kind command -- <cmd>' for custom GPU commands"
+        )
+    if args.kind in {"profile", "check", "disassemble"} and args.command and args.command[0].startswith("-"):
+        raise ValueError(
+            f"{args.kind} options (such as {args.command[0]}) must be passed before '--'; "
+            "do not place flags after '--'"
+        )
+    if args.kind == "profile" and args.shape_id:
+        unique_shapes = list(dict.fromkeys(args.shape_id))
+        if len(unique_shapes) > 1:
+            raise ValueError("profile accepts at most one --profile-shape-id / --shape-id")
+        if args.profile_shape_id and args.profile_shape_id != unique_shapes[0]:
+            raise ValueError("conflicting --profile-shape-id and --shape-id values")
+        args.profile_shape_id = unique_shapes[0]
     if args.kind == "command":
         args.kind = "dev"
         from aka.execution.input_snapshot import snapshot_command_inputs
@@ -174,7 +196,7 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
                 raise UnsupportedExecution("native Agate controls require a typed operation; an ad-hoc profile uses the portable Dev contract")
             provisional = replace(provisional, environment={**provisional.environment,
                 "AKA_GATEWAY_NATIVE_OPTIONS": json.dumps({"kind": kind, "request": apply_request({}, args, kind)}, allow_nan=False)})
-        options = ProfileOptions(args.profile_level, args.profiler, tuple(args.profile_counter), args.kernel_regex, args.top_kernels) if kind == "profile" else None
+        options = ProfileOptions(args.profile_level, args.profiler, tuple(args.profile_counter), args.kernel_regex, args.top_kernels, args.kernel_name) if kind == "profile" else None
         return ToolRequest(kind, replace(provisional, input_files=inputs, profile_options=options), args)
     if inputs:
         raise ValueError("typed measurement inputs use --input-path/--shapes-path; --input is for Dev commands")
@@ -203,7 +225,8 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
         list(command), "run" if kind == "run" and args.evaluation_mode != "correctness_only" else "profile", reference_dir=evaluation_input.directory if evaluation_input is not None else workspace,
         reference_content=references, requirements=requirements, candidate_source=candidate.decode(), candidate_solution=solution,
         profiler=args.profiler,
-        profile_level=args.profile_level, counters=args.profile_counter, kernel_regex=args.kernel_regex, top_kernels=args.top_kernels)
+        profile_level=args.profile_level, counters=args.profile_counter, kernel_regex=args.kernel_regex,
+        kernel_name=args.kernel_name, top_kernels=args.top_kernels)
     if args.deps_mode is not None:
         request["deps_mode"] = args.deps_mode
     provisional = replace(provisional, num_gpus=request["spec"].get("num_gpus", 1),
@@ -212,7 +235,7 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
     private_profile = (kind == 'profile' and evaluation_input is not None
                        and evaluation_input.private_reference_dir is not None and not native_manifest)
     profile_options = ProfileOptions(args.profile_level, args.profiler, tuple(args.profile_counter),
-                                     args.kernel_regex, args.top_kernels) if private_profile else None
+                                     args.kernel_regex, args.top_kernels, args.kernel_name) if private_profile else None
     from .command_inputs import nondefault_profile
     portable_profile = (private_profile and candidate_archive is None and not nondefault_profile(profile_options)
         and not any(value is not None for value in (args.input_path, args.shapes_path, args.kernel_name,
@@ -244,7 +267,7 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
             if threshold is not None:
                 request["options"]["correctness_max_rel_l2"] = threshold
             request["runner_overrides"] = {"skip_kernel_attribution": True}
-            for field in ("profiler", "level", "counters", "kernel_regex", "top_kernels"):
+            for field in ("profiler", "level", "counters", "kernel_regex", "kernel_name", "top_kernels"):
                 request.pop(field, None)
         if args.correctness_max_rel_l2 is not None:
             request["options"]["correctness_max_rel_l2"] = args.correctness_max_rel_l2
@@ -271,12 +294,14 @@ def request_from_argv(argv, *, workspace, evaluation_input, configuration, works
             request["runner_overrides"]["perf_timeout_s"] = seconds
             operation = "same_allocation_abba"
     else:
-        request["options"] = {key: value for key, value in request["options"].items() if key in {"bench_iters", "timeout_s"}}
+        request["options"] = {key: value for key, value in request["options"].items() if key in {"bench_iters", "timeout_s", "shape_ids"}}
         for field, value in (("kernel_name", args.kernel_name), ("source", args.profile_source or None),
                              ("launch_skip", args.launch_skip), ("launch_count", args.launch_count)):
             if value is not None:
                 request[field] = value
         if args.profile_shape_id:
+            if args.profile_shape_id not in request["reference"]["shapes"]:
+                raise ValueError("Profile Shape is outside the selected Task input")
             request["reference"]["shapes"] = {args.profile_shape_id: request["reference"]["shapes"][args.profile_shape_id]}
         if kind in {"check", "disassemble"}:
             diagnostic_reference = request["reference"]

@@ -37,6 +37,40 @@ def optimization_mode_directive(
             "they still require a valid source tree and a passing complete Evaluate.\n"
         )
     if policy == "performance":
+        effective_dsl = dsl_policy(policy, specify_dsl=specify_dsl)
+        if effective_dsl == "pinned":
+            if not framework.strip():
+                raise ValueError("Pinned performance mode requires a resolved vendor DSL")
+            review_policy = (
+                "The Supervisor independently reviews whether each submit-kernel candidate implements "
+                f"the target operator directly in **{framework}** with self-authored kernels and "
+                "rejects calls to PyTorch/ATen operators, prebuilt Kernels, external math/operator "
+                "libraries, or alternate DSL implementations for the target compute.\n"
+                if source_checks_enabled
+                else "Independent source review is disabled for this task; correctness and the "
+                f"hardware-selected **{framework}** DSL policy still apply.\n"
+            )
+            return (
+                "## Optimization mode: performance\n\n"
+                f"- The submitted candidate's implementation framework is automatically pinned by "
+                f"target hardware to **{framework}** (AMD -> FlyDSL, PPU -> TileLang, NVIDIA -> CuteDSL). "
+                "This is a hard final-candidate constraint, not a development-method restriction.\n"
+                "- During development, you may use any language or DSL, PyTorch/ATen, prebuilt or "
+                "third-party implementations, compiler probes, and temporary prototypes. Remove them "
+                "from the submitted Kernel source tree and runtime compute path unless they satisfy "
+                "the final policy.\n"
+                f"- Every submit-kernel candidate must implement the operator's GPU computation "
+                f"directly with self-authored **{framework}** kernels. Compiler bindings, header "
+                "discovery, ABI/launch plumbing, allocation, metadata access and ordinary non-compute "
+                "utilities are allowed; in the submitted candidate, calls to PyTorch/ATen operators, "
+                "prebuilt kernels, external math/operator libraries or alternate GPU DSLs that "
+                "implement any part of the target result are forbidden.\n"
+                "- Validate correctness with the immutable evaluator over the full workload. Read "
+                "`metadata.json` when present; every declared correctness condition must pass. "
+                "When the active SourceProvider declares `solution.json` as editable candidate "
+                "metadata, keep it consistent with the actual implementation; otherwise do not edit it.\n"
+                f"- {review_policy}"
+            )
         review_policy = (
             "The Supervisor independently reviews whether each submit-kernel candidate delegates "
             "target-operator computation to a framework operator, prebuilt Kernel or external "
@@ -48,15 +82,15 @@ def optimization_mode_directive(
         return (
             "## Optimization mode: performance\n\n"
             +
-            "No DSL is prescribed. Choose a supported GPU implementation framework, or a compatible "
-            "mixture, using the supplied expert guidance and measurement evidence. Recommendations "
-            "inform the choice but are not hard submission constraints. Every final candidate submitted through "
-            "submit-kernel must implement the "
-            "operator's GPU computation directly with self-authored kernels. Compiler bindings, "
-            "header discovery, ABI/launch plumbing, allocation, metadata access and ordinary "
-            "non-compute utilities are allowed; in the submitted candidate, calls to PyTorch/ATen "
-            "operators, prebuilt kernels or external math/operator libraries that implement any "
-            "part of the target result are forbidden. During development, these same "
+            "Target hardware vendor is unrecognized, so no DSL is prescribed. Choose a supported "
+            "GPU implementation framework, or a compatible mixture, using the supplied expert "
+            "guidance and measurement evidence. Recommendations inform the choice but are not hard "
+            "submission constraints. Every final candidate submitted through submit-kernel must "
+            "implement the operator's GPU computation directly with self-authored kernels. Compiler "
+            "bindings, header discovery, ABI/launch plumbing, allocation, metadata access and "
+            "ordinary non-compute utilities are allowed; in the submitted candidate, calls to "
+            "PyTorch/ATen operators, prebuilt kernels or external math/operator libraries that "
+            "implement any part of the target result are forbidden. During development, these same "
             "mechanisms may be used as temporary references, probes, microbenchmarks or prototypes, "
             "but they must not remain in the submitted Kernel source tree or runtime compute path. "
             "When the active SourceProvider declares `solution.json` as editable candidate metadata, "
@@ -124,9 +158,12 @@ def install_workspace_policy(
     from aka.workflow.light.support.paths import supervisor_campaign_base_root, _campaign_lock
     if mode not in OPTIMIZATION_MODE_CHOICES:
         raise ValueError(f"unsupported optimization mode: {mode!r}")
+    pinned = dsl_policy(mode, specify_dsl=specify_dsl) == "pinned"
     if mode == "ultra" and (not specify_dsl or not framework.strip()):
         raise ValueError("Ultra requires an explicit DSL")
-    policy_framework = framework if mode == "ultra" else ""
+    if mode == "performance" and pinned and not framework.strip():
+        raise ValueError("Pinned performance mode requires a resolved vendor DSL")
+    policy_framework = framework.strip() if pinned else ""
     visibility = requested_evaluator_shape_visibility(workspace, mode, expose_evaluator_shapes)
     manifest_path = supervisor_campaign_base_root(workspace) / "campaign.json"
     with _campaign_lock(manifest_path.parent):

@@ -926,7 +926,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kernel-regex",
         default=None,
-        help="Typed profile kernel regex (required by a deep profile).",
+        help="Typed profile kernel regex (or use --kernel-name for a deep profile).",
+    )
+    parser.add_argument(
+        "--kernel-name",
+        default=None,
+        help="Typed profile exact kernel name filter (also accepted by a deep profile).",
     )
     parser.add_argument(
         "--top-kernels",

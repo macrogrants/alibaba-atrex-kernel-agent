@@ -174,6 +174,7 @@ class RuntimeConfig:
     wiki_profile_root: Path | None = None
     task_id: str = ""
     optimization_mode: str = "fast"
+    min_improvement_pct: float = 0.0
     workspace_policy: str = ""
     workspace: Path | None = None
     # Pooled trajectories share the Campaign-owned Measurement Store. Journal,
@@ -187,7 +188,8 @@ class RuntimeConfig:
     measurement_repetitions: int = 1
     pause_agent_during_requests: bool = False
     research_synchronization: str = "independent"
-    agate_tools: tuple[str, ...] = ("env", "evaluate", "command")
+    agate_tools: tuple[str, ...] = ("env", "evaluate", "command", "check", "profile", "disassemble")
+    gateway_outage_threshold: int = 3
     wiki_enabled: bool = True
     wiki_options: WikiConfig = field(default_factory=WikiConfig)
     # Selected aka.contracts.wiki.WikiProvider; None selects the built-in local store.
@@ -196,6 +198,8 @@ class RuntimeConfig:
     def __post_init__(self):
         from aka.contracts.agate_tools import normalize_agate_tools
         object.__setattr__(self, "agate_tools", normalize_agate_tools(self.agate_tools))
+        if type(self.gateway_outage_threshold) is not int or self.gateway_outage_threshold < 0:
+            raise ValueError("Runtime gateway_outage_threshold must be a non-negative integer")
         if not isinstance(self.workspace_policy, str):
             raise TypeError("Runtime workspace_policy must be text")
         if type(self.pause_agent_during_requests) is not bool:
@@ -431,6 +435,70 @@ class _OperationHandler:
                           allow_nan=False).encode()
 
 
+_GATEWAY_OUTAGE_HTTP_STATUSES = frozenset({502, 503, 504})
+_GATEWAY_OUTAGE_PHRASES = (
+    "502 bad gateway",
+    "503 service temporarily unavailable",
+    "504 gateway",
+    "gateway http 502",
+    "gateway http 503",
+    "gateway http 504",
+    "service temporarily unavailable",
+    "gpu_capacity_unavailable",
+    "leader_transition",
+)
+# Top-level stderr may occasionally include candidate stderr, so restrict raw
+# stderr matching to Agate-specific gateway markers rather than generic HTTP text.
+_GATEWAY_STDERR_OUTAGE_CODES = (
+    "gateway http 502",
+    "gateway http 503",
+    "gateway http 504",
+    "gpu_capacity_unavailable",
+    "leader_transition",
+)
+
+
+def _gateway_service_outage_reason(response: object) -> str | None:
+    """Detect persistent upstream gateway 5xx service unavailability."""
+    if not isinstance(response, dict):
+        return None
+    candidates: list[dict] = [response]
+    agent_result = response.get("agent_result")
+    if isinstance(agent_result, dict):
+        candidates.append(agent_result)
+        nested = agent_result.get("result")
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for item in candidates:
+        status = item.get("http_status")
+        if type(status) is int and status in _GATEWAY_OUTAGE_HTTP_STATUSES:
+            return f"HTTP {status}"
+        err = item.get("error")
+        if isinstance(err, dict):
+            err_status = err.get("http_status") or err.get("status")
+            if type(err_status) is int and err_status in _GATEWAY_OUTAGE_HTTP_STATUSES:
+                return f"HTTP {err_status}"
+            for field in ("message", "code", "reason", "detail"):
+                val = err.get(field)
+                if isinstance(val, str):
+                    low = val.casefold()
+                    for phrase in _GATEWAY_OUTAGE_PHRASES:
+                        if phrase in low:
+                            return phrase
+        elif isinstance(err, str):
+            low = err.casefold()
+            for phrase in _GATEWAY_OUTAGE_PHRASES:
+                if phrase in low:
+                    return phrase
+    stderr = response.get("stderr")
+    if isinstance(stderr, str) and stderr:
+        low = stderr.casefold()
+        for phrase in _GATEWAY_STDERR_OUTAGE_CODES:
+            if phrase in low:
+                return phrase
+    return None
+
+
 class SupervisorRuntime:
     def __init__(self, config: RuntimeConfig, *, workspace_provider=None, services=None):
         self.config = config
@@ -457,6 +525,8 @@ class SupervisorRuntime:
         self.capabilities: dict[str, Capability] = {}
         self.journals: dict[Path, JournalBinding] = {}
         self.closed = False
+        self._consecutive_gateway_5xx = 0
+        self._gateway_outage_reason: str | None = None
         self.slots = threading.BoundedSemaphore(16)
         self.temporary = tempfile.TemporaryDirectory(prefix="aka-supervisor-")
         self.root = Path(self.temporary.name).resolve()
@@ -568,6 +638,58 @@ class SupervisorRuntime:
             capability = self.capabilities.pop(token, None)
         if capability and capability.agent_session is not None:
             capability.agent_session.cancel()
+
+    def _cancel_active_sessions(self) -> None:
+        with self.lock:
+            sessions = [
+                cap.agent_session
+                for cap in self.capabilities.values()
+                if cap.agent_session is not None
+            ]
+        for session in sessions:
+            try:
+                session.cancel()
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to cancel Agent session on gateway outage")
+
+    def observe_gateway_job_outcome(self, operation: str, response: object) -> str | None:
+        """Trip a circuit breaker after consecutive gateway 5xx write failures.
+
+        Read-only ``env`` queries do not reset a write-path outage, because a
+        gateway ingress can serve GET ``/v1/env`` while POST ``/v1/jobs/*``
+        returns persistent 502/503/504 errors.
+        """
+        if operation == "env":
+            return None
+        outage = _gateway_service_outage_reason(response)
+        with self.lock:
+            if outage is None:
+                self._consecutive_gateway_5xx = 0
+                return None
+            self._consecutive_gateway_5xx += 1
+            count = self._consecutive_gateway_5xx
+            threshold = self.config.gateway_outage_threshold
+            if threshold <= 0 or count < threshold:
+                return None
+            reason = (
+                f"Remote GPU gateway returned {count} consecutive service-unavailable "
+                f"responses ({outage}) on {operation}; pausing Campaign to prevent idle token burn."
+            )
+            self._gateway_outage_reason = reason
+        logging.getLogger(__name__).error("[supervisor] gateway circuit breaker tripped: %s", reason)
+        print(f"[supervisor] gateway circuit breaker tripped: {reason}", file=sys.stderr, flush=True)
+        timer = threading.Timer(0.25, self._cancel_active_sessions)
+        timer.daemon = True
+        timer.start()
+        return reason
+
+    def raise_if_gateway_outage(self) -> None:
+        with self.lock:
+            reason = self._gateway_outage_reason
+        if reason:
+            from aka.execution.recovery import EnvironmentUnavailable
+
+            raise EnvironmentUnavailable(reason)
 
 
 
@@ -1093,6 +1215,15 @@ class SupervisorRuntime:
                 identity=identity, kernels=kernels, deadline=capability.deadline,
                 check_wait=check_wait)
             agent_result = response.get("agent_result", {})
+            outage_reason = self.observe_gateway_job_outcome(operation, response)
+            if outage_reason and isinstance(agent_result, dict):
+                result_body = agent_result.get("result")
+                if isinstance(result_body, dict):
+                    result_body["circuit_breaker_tripped"] = True
+                    result_body["next_action"] = (
+                        "Remote GPU gateway is persistently unavailable (5xx). "
+                        "Supervisor is pausing this Campaign cleanly; do not sleep or retry in a loop."
+                    )
             record_id = agent_result.get("gateway_record_id")
             if capability.journal and record_id:
                 service = capability.journal.service
@@ -1379,6 +1510,60 @@ class SupervisorRuntime:
                 next_action="Commit a complete evaluator-compatible Kernel source tree and submit that commit.",
             ) from error
 
+        evaluation_evidence = kernel_full_evaluation_evidence(
+            self.measurements,
+            commit_id,
+        )
+        if (
+            getattr(self.config, "optimization_mode", None) == "performance"
+            and isinstance(evaluation_evidence, Mapping)
+            and evaluation_evidence.get("status") == "passed"
+            and binding.service.submissions_root is not None
+        ):
+            import math
+            from aka.workflow.light.long_horizon.submissions import best_accepted_submission
+
+            best = best_accepted_submission(
+                binding.service.submissions_root,
+                lineage=binding.service.lineage,
+            )
+            cand_us = evaluation_evidence.get("latency_us_geomean")
+            if (
+                best is not None
+                and best[1] != commit_id
+                and type(cand_us) in (int, float)
+                and math.isfinite(float(cand_us))
+                and float(cand_us) > 0.0
+            ):
+                best_us, best_commit, best_sub_id = best
+                min_pct = float(getattr(self.config, "min_improvement_pct", 0.0) or 0.0)
+                improvement_pct = (best_us - float(cand_us)) * 100.0 / best_us
+                if float(cand_us) >= best_us or (min_pct > 0.0 and improvement_pct < min_pct):
+                    return {
+                        "accepted": False,
+                        "source_contract": "pass",
+                        "review": {
+                            "verdict": "not_applicable",
+                            "checks": [],
+                            "dependencies": [],
+                            "summary": (
+                                f"Skipped final-source Review: candidate latency {float(cand_us):.3f} us "
+                                f"did not improve over best accepted {best_us:.3f} us ({best_commit[:8]})."
+                            ),
+                        },
+                        "implementation_review": {"availability": "skipped_non_improving"},
+                        "diagnostics": [],
+                        "evaluation_evidence": {
+                            **dict(evaluation_evidence),
+                            "status": "not_improved",
+                            "reason_code": "non_improving_submission",
+                            "best_accepted_latency_us_geomean": best_us,
+                            "best_accepted_commit_id": best_commit,
+                            "best_accepted_submission_id": best_sub_id,
+                            "improvement_pct": round(improvement_pct, 4),
+                        },
+                    }
+
         policy_validator = getattr(self, "production_policy_validator", None)
         production_applicable = bool(getattr(self, "production_review_required", False))
         violations: list[str] = []
@@ -1424,10 +1609,6 @@ class SupervisorRuntime:
             else:
                 violations = list(policy_result)
                 implementation_review = {"availability": "unavailable"}
-        evaluation_evidence = kernel_full_evaluation_evidence(
-            self.measurements,
-            commit_id,
-        )
         return {
             "accepted": (
                 not violations

@@ -18,7 +18,7 @@ Skill-driven launch still requires explicit GPU, mode, Agent and isolation choic
 | `--platform TOKEN` | required | User-selected GPU product |
 | `--hardware TOKEN` | platform | Agate hardware route, if different |
 | `--optimization-mode MODE` | `fast` | `fast`, `performance`, `ultra` |
-| `--framework DSL` | empty | Required for Ultra; Fast/Performance are open DSL |
+| `--framework DSL` | empty | Required for Ultra; forbidden in Performance (auto-pinned: AMD -> `FlyDSL`, PPU -> `TileLang`, NVIDIA -> `CuteDSL`, open for unknown); open in Fast |
 | `--agent-cli NAME` | `claude` | `claude`, `codex`, `qodercli`, `pi`, `dsh` |
 | `--max-iters N` | 20 | Maximum persistent Session audit segments |
 | `--token-budget N` | 0 | Main Agent token budget; zero means no token stop |
@@ -34,10 +34,10 @@ selection; do not replace its profile or patch while resuming.
 
 ## Agent-visible Agate tools
 
-`--agate-tools env evaluate command` is the default. Supply a replacement list, for example
-`--agate-tools env evaluate command profile`, or `--agate-tools all` for all seven kinds:
-`env`, `evaluate`, `command`, `profile`, `dev`, `check`, `disassemble`.
-The typed JSON equivalent is `--runtime '{"agate_tools":["env","evaluate","command"]}'`;
+`--agate-tools env evaluate command check profile disassemble` is the default (`dev` stays opt-in). Supply a replacement list, for example
+`--agate-tools env evaluate command`, or `--agate-tools all` for all seven kinds:
+`env`, `evaluate`, `command`, `check`, `profile`, `disassemble`, `dev`.
+The typed JSON equivalent is `--runtime '{"agate_tools":["env","evaluate","command","check","profile","disassemble"]}'`;
 an empty array exposes no Agate tools. `all` must appear alone. Unknown and duplicate names
 are rejected at launch. The selection persists in WorkflowLaunch and applies to every lineage.
 
@@ -62,8 +62,7 @@ reason rather than being silently clipped. All Agate calls use the SDK. Runtime
 polls a known Job with short reads within the budget; it does not blindly resubmit
 an ambiguous request without a Job ID or idempotency guarantee.
 
-Evaluate and ABBA use Ray Data with `shape_shards=1`. Both retain the
-full reference and pass selected `options.shape_ids`, without rebuilding batch-local references. Requests set `lock_clocks=true` without specific MHz.
+Ordinary Evaluate omits `shape_shards` by default so Agate can auto-shard multi-Shape batches across workers, while ABBA pins `shape_shards=1` for same-allocation comparison. Both retain the full reference and pass selected `options.shape_ids`, scaling batch `timeout_s` with batch size without rebuilding batch-local references. Requests set `lock_clocks=true` without specific MHz.
 Aggregation follows `metadata.performance_objective` after all batches complete.
 
 ## Composition patches

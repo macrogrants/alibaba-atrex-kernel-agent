@@ -37,13 +37,14 @@ def create_launch(problem_directory: Path, *, workspace_base: Path,
     if workspace_suffix and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", workspace_suffix) is None:
         raise ValueError("workspace suffix must be normalized lowercase alphanumeric/underscore")
     base = Path(workspace_base).expanduser().resolve()
+    effective_framework = settings.resolved_framework
     source = problem_source(problem_directory, settings.optimization_mode, workspace=base,
-                            suffix=workspace_suffix or f"{settings.framework}_{settings.platform}",
+                            suffix=workspace_suffix or f"{effective_framework}_{settings.platform}",
                             expose_evaluator_shapes=settings.expose_evaluator_shapes)
     suffix = workspace_suffix or "_".join(
         re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
         for value in (settings.optimization_mode,
-                      settings.framework if settings.specify_dsl else "open_dsl",
+                      effective_framework if settings.specify_dsl else "open_dsl",
                       settings.platform)
     )
     name = source.directory.name + "_" + suffix

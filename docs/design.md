@@ -48,8 +48,10 @@ Research annotations are optional. The default serial launch disables both modul
 
 `submit-kernel` reviews an exact Agent commit. It requires a passing complete full Evaluate
 with parseable per-Shape performance, but no performance improvement. Fast skips independent
-final-source review; Performance requires self-authored core computation; Ultra additionally
-requires the explicitly configured DSL. Explicit ABBA remains an optional measurement.
+final-source review; Performance requires self-authored core computation and pins the DSL by
+GPU vendor (AMD -> `FlyDSL`, PPU -> `TileLang`, NVIDIA -> `CuteDSL`, leaving unknown hardware
+open-DSL; passing `--framework` is rejected); Ultra requires self-authored core computation in
+the explicitly configured DSL. Explicit ABBA remains an optional measurement.
 
 Only accepted submissions enter lineage winners, global winners and Pareto views. Scores
 follow the problem's declared objective after all Shape batches are aggregated. Runtime
@@ -64,8 +66,11 @@ with `--warmup-iters`, `--bench-iters`, and `--evaluation-step-timeout`. Explici
 are preserved or rejected with a concrete explanation, not silently clipped. Agent Sessions
 and Reviews have no active-time deadline.
 
-Outer batches contain at most 10 Shapes. Ray Data uses `shape_shards=1`. Ordinary Evaluate
-and native ABBA retain the full reference and select batch IDs through `options.shape_ids`.
+Outer batches contain at most 10 Shapes (clamped under Agate's 10,800 s typed-job limit when
+per-Shape timeouts scale up). Ordinary Evaluate omits `shape_shards` by default so Agate can
+auto-shard batches across workers; native ABBA pins `shape_shards=1` so baseline and candidate
+share one GPU allocation. Both retain the full reference and select batch IDs through
+`options.shape_ids`.
 Requests ask for
 best-effort clock locking without prescribing MHz. Structured SDK rejection and candidate
 failure diagnostics remain in both audit evidence and actionable Agent receipts.

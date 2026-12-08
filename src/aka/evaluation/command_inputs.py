@@ -73,16 +73,17 @@ def validate_command(command):
 def nondefault_profile(options):
     return options is not None and (options.level not in {None, "sol"}
         or options.profiler is not None or bool(options.counters)
-        or options.kernel_regex is not None or options.top_kernels is not None)
+        or options.kernel_regex is not None or options.kernel_name is not None
+        or options.top_kernels is not None)
 
 
 def validate_prepared_profile(request, options):
     from aka.contracts.execution import ProfileOptions
     captured = ProfileOptions(level=request.get("level"), profiler=request.get("profiler"),
         counters=tuple(request.get("counters", ())), kernel_regex=request.get("kernel_regex"),
-        top_kernels=request.get("top_kernels"))
-    if captured.level == "deep" and not captured.kernel_regex:
-        raise ValueError("deep profile requires a kernel regex")
+        top_kernels=request.get("top_kernels"), kernel_name=request.get("kernel_name"))
+    if captured.level == "deep" and not (captured.kernel_regex or captured.kernel_name):
+        raise ValueError("deep profile requires a kernel regex or kernel name")
     if options is None:
         return
     actual = asdict(captured)

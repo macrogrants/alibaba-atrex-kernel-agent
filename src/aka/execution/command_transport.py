@@ -49,7 +49,8 @@ def sandbox_options(command):
     profile = command.profile_options
     if profile is not None:
         for flag, value in (("--profile-level", profile.level), ("--profiler", profile.profiler),
-                            ("--kernel-regex", profile.kernel_regex), ("--top-kernels", profile.top_kernels)):
+                            ("--kernel-regex", profile.kernel_regex), ("--kernel-name", profile.kernel_name),
+                            ("--top-kernels", profile.top_kernels)):
             if value is not None:
                 arguments.extend((flag, str(value)))
         for counter in profile.counters:

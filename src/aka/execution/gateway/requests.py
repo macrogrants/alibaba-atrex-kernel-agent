@@ -83,7 +83,7 @@ def operation_request(request, kind, *, ssh=False):
                             "kernel_name", "top_kernels", "source", "launch_skip", "launch_count"}
         value = {key: item for key, item in value.items() if key in allowed}
         value["options"] = {key: item for key, item in value.get("options", {}).items()
-                            if key in {"bench_iters", "timeout_s"}}
+                            if key in {"bench_iters", "timeout_s", "shape_ids"}}
         return value
     if kind not in {"check", "disassemble"}:
         raise ValueError("unsupported prepared gateway operation")

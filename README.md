@@ -57,11 +57,12 @@ keep a checkout matching the installed module distributions.
 
 ## Quick Start
 
-Agent-visible Agate tools default to `env`, `evaluate`, and `command`.
+Agent-visible Agate tools default to `env`, `evaluate`, `command`, `check`,
+`profile`, and `disassemble` (`dev` remains opt-in).
 On supported backends, agents can request an ABBA comparison by passing
 `--baseline-commit` to `evaluate`.
-Select them with `--agate-tools env evaluate command profile`, or use `--agate-tools all`
-to also expose `profile`, `dev`, `check`, and `disassemble`. This is a replacement list,
+Select a custom set with `--agate-tools env evaluate command`, or use `--agate-tools all`
+to also expose `dev`. This is a replacement list,
 not an additive flag. Disabled tools are rejected before GPU submission. Wiki,
 Direction/Experiment, and `submit-kernel` keep their independent configuration.
 
@@ -70,8 +71,10 @@ Choose one final-source policy:
 
 - **Fast:** `--optimization-mode fast`; the Agent chooses a DSL and may use declared,
   reproducible compute libraries.
-- **Performance:** `--optimization-mode performance`; the Agent chooses a DSL using expert
-  guidance, while submitted core computation must be self-authored.
+- **Performance:** `--optimization-mode performance`; submitted core computation must be
+  self-authored and the DSL is automatically pinned by GPU vendor (AMD -> `FlyDSL`, PPU ->
+  `TileLang`, NVIDIA -> `CuteDSL`; unknown hardware leaves DSL selection open). Passing
+  `--framework` is rejected; use Ultra to choose a custom DSL.
 - **Ultra:** `--optimization-mode ultra --framework Cuda`; submitted core computation must be
   self-authored in the explicitly configured DSL. Ultra rejects launch when `--framework` is absent.
 

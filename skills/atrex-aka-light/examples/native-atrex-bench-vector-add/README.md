@@ -31,8 +31,9 @@ Before preparing or launching this example, explicitly obtain from the user:
    not defaults;
 4. the Agent CLI: `claude` (Claude Code), `codex`, `qodercli`, `pi`, or `dsh`;
 5. the optimization mode after explaining that Fast permits declared external core implementations,
-   Performance requires self-authored core computation with an Agent-selected DSL, and Ultra also
-   requires a user-pinned DSL.
+   Performance requires self-authored core computation with a hardware-pinned DSL (AMD -> FlyDSL,
+   PPU -> TileLang, NVIDIA -> CuteDSL; unknown hardware remains open DSL; `--framework` is
+   rejected), and Ultra requires self-authored core computation with a user-pinned DSL.
 6. whether to use the Bubblewrap Agent Sandbox (`light-sandbox`) or run the Agent natively without
    Bubblewrap (`light`). Clarify that this does not create or select an Aone Sandbox. When Sandbox
    is selected, also ask for `private` (private PID namespace/procfs) or `host` (shared outer PID

@@ -109,8 +109,20 @@ class WorkflowStartup:
         if selected_ssh() and any(shutil.which(command) is None for command in ("ssh", "scp")):
             raise ValueError("selected SSH execution requires ssh and scp")
         problem = self._workflow._load_problem(launch.request)
-        arch, _endpoint = prepare_runtime(launch, problem)
-        request = replace(launch.request, settings=replace(launch.request.settings, arch=arch))
+        arch, _endpoint, dsl_refs = prepare_runtime(launch, problem)
+        merged_refs = (
+            (*launch.request.settings.agent_reference_paths, *dsl_refs)
+            if dsl_refs
+            else launch.request.settings.agent_reference_paths
+        )
+        request = replace(
+            launch.request,
+            settings=replace(
+                launch.request.settings,
+                arch=arch,
+                agent_reference_paths=merged_refs,
+            ),
+        )
         return self._run_campaign(request, problem)
 
     def _run_campaign(self, request, problem):

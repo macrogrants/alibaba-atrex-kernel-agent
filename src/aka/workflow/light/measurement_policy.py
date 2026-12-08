@@ -23,9 +23,9 @@ CANDIDATE_TIMEOUT = DEFAULT_CANDIDATE_TIMEOUT
 PERFORMANCE_TIMEOUT = DEFAULT_PERFORMANCE_TIMEOUT
 # Light creates one independent Eval job for each outer batch.  Every job keeps
 # the complete reference bundle and uses Agate's native ``shape_ids`` selector.
-# The request currently forces ``shape_shards=1`` to use the Ray Data contract
-# without requiring heterogeneous workers to produce merge-compatible runtime
-# environments.
+# Ordinary Evaluate omits ``shape_shards`` by default so Agate auto-shards
+# multi-Shape batches across workers; same-allocation ABBA explicitly pins
+# ``shape_shards=1``.
 SHAPE_BATCH_SIZE = DEFAULT_SHAPE_BATCH_SIZE
 BATCH_WORKERS = 16
 MEASUREMENT_CONTRACT = "runtime-native-eval-v1"

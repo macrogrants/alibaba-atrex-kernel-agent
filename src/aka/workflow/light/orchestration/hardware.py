@@ -11,42 +11,12 @@ from .constants import (
     NVIDIA_FRAMEWORKS,
     PPU_FRAMEWORKS,
 )
+from aka.task.hardware import (
+    PERFORMANCE_VENDOR_FRAMEWORKS,
+    hardware_vendor,
+    performance_mode_framework,
+)
 from aka.task.source.inspection import source_uses_gluon
-
-
-def _hardware_token(value: object) -> str:
-    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
-
-
-def hardware_vendor(platform: str, arch: str = "") -> str:
-    """Return ``nvidia``, ``amd``, ``ppu``, or ``unknown`` for framework dispatch.
-
-    Runtime architecture is authoritative because gateway device names can be
-    desensitized. Platform-name matching is only a fallback for dry runs or an
-    unavailable runtime probe.
-
-    PPU is the exception: it reports a borrowed ``sm_89``, so the runtime arch
-    cannot separate it from a genuine Ada part and the platform name is the only
-    signal that can. Its name check therefore runs before the arch match.
-    """
-    token = _hardware_token(platform)
-    if re.match(r"^(?:PPU|ZW)", token):
-        return "ppu"
-
-    runtime_arch = arch.strip().lower()
-    if re.fullmatch(r"sm_?\d+", runtime_arch):
-        return "nvidia"
-    if re.fullmatch(r"gfx[0-9a-f]+", runtime_arch):
-        return "amd"
-
-    if re.match(r"^(?:AMD|MI\d|RADEON|INSTINCT)", token):
-        return "amd"
-    if re.match(
-        r"^(?:NVIDIA|CUDA|GEFORCE|RTX|QUADRO|TESLA|DGX|GB\d|[BHALTVP]\d|PRO\d)",
-        token,
-    ):
-        return "nvidia"
-    return "unknown"
 
 
 def supported_frameworks(platform: str, arch: str = "") -> tuple[str, ...]:

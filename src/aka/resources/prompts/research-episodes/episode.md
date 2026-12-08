@@ -22,10 +22,22 @@ inherits the same conversation, workspace, and Agent Git history.
 2. Choose the unresolved path with the greatest plausible full-workload impact. A Direction is a durable program around a bottleneck, regime, or architecture objective; Experiments summarize concrete trials and may combine related candidates that inform one decision. Bound risk with probes instead of avoiding high-upside work.
 3. Manage development with Agent Git. Commit the complete candidate and leave the worktree clean before Kernel-bound Runtime requests. Run the smallest decisive measurement, inspect its Record, then keep, repair, or restore from evidence. When Experiment recording is enabled, record the evidence and decision before acting on it; batch trials only until that decision is made.
 4. Repeat `probe → candidate → measurement → revert/keep` cycles while valuable work remains. A checkpoint or failed candidate is not a reason to stop.
-5. Use `submit-kernel` when you judge an exact commit ready to serve as a final implementation for the current mode. It must already have a passing standard full Evaluate with complete per-Shape performance data. Submit when ready, not mechanically after every Evaluate and not only at the end of an Episode. Fast permits declared reproducible compute libraries; Performance requires self-authored core compute while leaving DSL selection to you; Ultra additionally requires the configured DSL.
+5. Use `submit-kernel` when you judge an exact commit ready to serve as a final implementation for the current mode. It must already have a passing standard full Evaluate with complete per-Shape performance data. Submit when ready, not mechanically after every Evaluate and not only at the end of an Episode. Fast permits declared reproducible compute libraries; Performance requires self-authored core compute and pins the DSL by GPU vendor (AMD -> FlyDSL, PPU -> TileLang, NVIDIA -> CuteDSL; unknown hardware remains open DSL); Ultra requires self-authored core compute in the explicitly configured DSL.
 
 Keep reasoning concise and act once the next step is testable. For a complex rewrite, first build
-the smallest end-to-end candidate that can be checked for correctness and measured. Use focused
+the smallest end-to-end candidate that can be checked for correctness and measured. Prefer a fast
+GPU-verified loop: use `--kind check` to verify compilation, validate correctness on 1–2
+representative Shapes (`--kind evaluate --mode correctness_only --shape-id <id>`), and use
+`--kind profile` / `--kind disassemble` (when enabled) to locate real bottlenecks before tuning
+tiles or running full Evaluate. On multi-Shape workloads with JIT DSLs (TileLang, Triton, FlyDSL,
+CuTeDSL), prefer symbolic/dynamic dimensions or bucketed specialization so full Evaluate does not
+compile hundreds of static kernels and hit per-step timeouts; when `metadata.json` provides
+per-case weights (such as `frequency_weight`) or `production_performance`, prioritize the
+highest-weight regimes after establishing full correctness. Do not install mismatched local DSL
+wheels to guess remote worker APIs—inspect the remote environment via `--kind env -- --frameworks`
+and `--sources` instead. If Runtime reports persistent remote gateway infrastructure errors
+(502/503/504), do not write local `sleep` polling loops or stack unverified blind commits; stop
+cleanly so the Supervisor or operator can recover the environment. Use focused
 probes to resolve implementation blockers; do not wait to settle every layout, pipeline, or
 boundary question before implementing. Cost models and local probes guide the trial, but do not
 rule out the whole optimization path unless their evidence applies to the proposed end-to-end

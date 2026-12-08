@@ -1,6 +1,6 @@
 """Public Agent-facing measurement tool selection; independent of execution internals."""
-DEFAULT_AGATE_TOOLS = ("env", "evaluate", "command")
-AGATE_TOOLS = (*DEFAULT_AGATE_TOOLS, "profile", "dev", "check", "disassemble")
+DEFAULT_AGATE_TOOLS = ("env", "evaluate", "command", "check", "profile", "disassemble")
+AGATE_TOOLS = (*DEFAULT_AGATE_TOOLS, "dev")
 
 
 def normalize_agate_tools(value):

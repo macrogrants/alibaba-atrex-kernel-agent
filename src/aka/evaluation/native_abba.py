@@ -70,7 +70,13 @@ def prepare_comparison(request, configuration, workspace, evaluation_input, cont
     from .gateway_request import prepare_request, _candidate_languages
     from .command_inputs import workload_environment
     from .private_inputs import selected_content
-    from .shapes import batch_shape_ids, shape_batch_request
+    from aka.contracts.evaluation import MAX_TYPED_GATEWAY_JOB_TIMEOUT
+    from .shapes import (
+        batch_shape_ids,
+        effective_shape_batch_size,
+        shape_batch_request,
+        shape_request_timeout,
+    )
     from .transport_results import _shape_batch_reference
     from .measurement import gateway_identity
     capabilities = configuration.execution_capabilities
@@ -170,15 +176,40 @@ def prepare_comparison(request, configuration, workspace, evaluation_input, cont
     shapes = list(payload["reference"]["shapes"])
     if request.expected_shape_ids is not None and set(shapes) != set(request.expected_shape_ids):
         raise ValueError("native ABBA Task Shape coverage differs from the requested workload")
-    batches = batch_shape_ids(shapes, configuration.shape_batch_size)
+    effective_batch = configuration.shape_batch_size
+    if configuration.timeout <= MAX_TYPED_GATEWAY_JOB_TIMEOUT:
+        effective_batch = effective_shape_batch_size(
+            configuration.timeout,
+            configuration.shape_batch_size,
+            0,
+            performance_timeout=configuration.per_run_timeout,
+        )
+    batches = batch_shape_ids(shapes, effective_batch)
     if not batches:
         raise ValueError("native ABBA requires at least one Task Shape")
     steps, identities = [], []
     for outer in range(configuration.measurement_repetitions):
         for ids in batches:
-            batch = shape_batch_request(payload, ids)
+            batch_timeout = (
+                min(
+                    MAX_TYPED_GATEWAY_JOB_TIMEOUT,
+                    shape_request_timeout(
+                        configuration.timeout,
+                        len(ids),
+                        performance_timeout=configuration.per_run_timeout,
+                    ),
+                )
+                if len(ids) > 1
+                else configuration.timeout
+            )
+            batch = shape_batch_request(
+                payload,
+                ids,
+                timeout_s=batch_timeout,
+                shape_shards=1,
+            )
             files = {name: value.decode("utf-8") for name, value in _shape_batch_reference(batch["reference"]).items()}
-            step = replace(command, requirements=requirements, source_archives=archives, num_gpus=payload["spec"].get("num_gpus", 1),
+            step = replace(command, timeout=batch_timeout, requirements=requirements, source_archives=archives, num_gpus=payload["spec"].get("num_gpus", 1),
                 submission=json.dumps({"schema_version": 1, "kind": "run", "request": batch,
                     "reference_files": files}, ensure_ascii=False, allow_nan=False).encode())
             capabilities.require(step)

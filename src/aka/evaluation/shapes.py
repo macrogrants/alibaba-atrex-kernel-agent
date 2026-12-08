@@ -2,9 +2,10 @@
 
 Light's outer batches are independent Agate Eval jobs.  Every job retains the
 complete evaluator reference and selects its batch through Agate's native
-``options.shape_ids`` contract.  The current compatibility policy forces one
-Ray Data shard per job while preserving the original opaque Shape IDs for
-result merging.
+``options.shape_ids`` contract.  Ordinary Evaluate omits ``shape_shards`` by
+default so Agate can auto-shard multi-Shape batches across workers, while
+ABBA explicitly pins ``shape_shards=1`` so baseline and candidate run on the
+same GPU allocation.
 """
 
 from __future__ import annotations
@@ -118,13 +119,16 @@ def shape_batch_request(
     shape_ids: list[str],
     *,
     timeout_s: int | None = None,
+    shape_shards: int | None = None,
 ) -> dict[str, Any]:
     """Build one independent native Shape-selected Eval job.
 
     The caller's request remains immutable.  The returned request retains the
-    complete reference bundle, selects only ``shape_ids`` through Agate's
-    native option, and forces one Ray Data shard until heterogeneous multi-
-    worker environments can be merged reliably.
+    complete reference bundle and selects only ``shape_ids`` through Agate's
+    native option.  When ``shape_shards`` is ``None``, any caller-specified
+    ``options.shape_shards`` is preserved and an omitted value leaves Agate's
+    automatic parallel sharding enabled; pass ``shape_shards=1`` for
+    single-worker modes such as same-allocation ABBA.
     """
     available = set(request_shape_ids(request))
     if not shape_ids:
@@ -143,7 +147,10 @@ def shape_batch_request(
     batched["runner_overrides"] = overrides
     options = dict(request.get("options") or {})
     options["shape_ids"] = list(shape_ids)
-    options["shape_shards"] = 1
+    if shape_shards is not None:
+        if type(shape_shards) is not int or shape_shards < 1:
+            raise ValueError("Shape shards must be a positive integer")
+        options["shape_shards"] = shape_shards
     batched["options"] = options
     # Every outer Eval batch, including native ABBA batches, requests Agate-
     # managed locked-clock measurement.

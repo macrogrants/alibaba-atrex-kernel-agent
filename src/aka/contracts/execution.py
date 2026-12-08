@@ -24,6 +24,7 @@ class ProfileOptions:
     counters: tuple[str, ...] = ()
     kernel_regex: str | None = None
     top_kernels: int | None = None
+    kernel_name: str | None = None
 
     def __post_init__(self):
         if self.level not in (None, "survey", "sol", "deep"):
@@ -37,6 +38,8 @@ class ProfileOptions:
             raise ValueError("profile counters must be nonempty strings")
         if self.kernel_regex is not None and not isinstance(self.kernel_regex, str):
             raise TypeError("profile kernel regex must be a string")
+        if self.kernel_name is not None and not isinstance(self.kernel_name, str):
+            raise TypeError("profile kernel name must be a string")
         if self.top_kernels is not None and (type(self.top_kernels) is not int or self.top_kernels < 1):
             raise ValueError("profile top kernels must be positive")
 
