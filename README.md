@@ -2,6 +2,12 @@
 
 AKA runs asynchronous kernel optimization tasks. An application supplies a source tree, a frozen correctness and timing contract, an execution target, and an objective. The research agent can profile and modify candidate kernels. The parent can reconnect to the task and export an accepted source revision.
 
+## Example Prompt
+
+Paste this prompt to your coding agent to start an optimization run:
+
+> Use Atrex Kernel Agent (`aka`, `aka-for-rsi` branch) to launch kernel optimization for all operators under `<path/to/operators>`, using the strongest verified implementation as both `baseline` and `seed`, and evaluate locally (`backend: "local"`, or switch to `agate` / a Kubernetes Pod `remote` if needed). Give each operator a budget of `20` episodes with high `evaluations` and `executions` limits (e.g. `1000000`) so runs are not stopped early by eval/exec caps, and set up an hourly monitor to automatically restart any interrupted workers (`aka task start`). Before launching, verify the environment and ask me for any missing inputs (such as contract/workload paths, execution backend/target, `agent` runtime/model, entry filename, or extra optimization constraints).
+
 ## Install
 
 Install the SDK with Python 3.10 or later:
@@ -22,14 +28,18 @@ A `baseline`/`seed` source tree plus a `workload` is **not sufficient by itself*
 
 | Input | Required | Notes |
 | --- | :---: | --- |
-| `contract` | Yes | Frozen correctness oracle + timing harness (`contract.json` + `judge.py` for custom commands, or `reference.py` + `input.py` + `shapes.json` for `atrex-bench`). |
-| `baseline` / `seed` | At least one | Initial source directory. In `aka.submit()`, `seed` defaults to `baseline`; in a normalized `task.json` (with `"adapter"`), `baseline` defaults to `seed`. |
+| `contract` | Yes | Frozen correctness oracle + timing harness directory (`contract.json` + `judge.py` for custom commands, or `reference.py` + `input.py` + `shapes.json` for `atrex-bench`). |
+| `baseline` / `seed` | At least one | Initial source **directories** (paths in `task.json` resolve relative to `task.json`). In `aka.submit()`, `seed` defaults to `baseline`; in a normalized `task.json` (with `"adapter"`), `baseline` defaults to `seed`. |
 | `workload` | Optional | Shapes/cases JSON frozen into `contract/workload.json` (or `contract/shapes.json` for `atrex-bench.v1`). Omit if already inside `contract/`. |
-| `execution` / `target` | Yes | `{"backend": "local"}`, `{"backend": "agate", "gpu": "H100"}`, or `{"backend": "remote", "config": {...}}` for a Kubernetes/ASI Pod. |
+| `execution` / `target` | Yes | `{"backend": "local"}` (local machine/GPU), `{"backend": "agate", "gpu": "H100"}`, or `{"backend": "remote", "config": {"pod": ..., "namespace": ..., "uid": ..., "transport": "kubectl"\|"asicli", ...}}` for a Kubernetes/ASI Pod. |
 | `objective` | Yes | Metric direction/constraints, e.g. minimize `latency_geomean` or `latency` in `us`. |
-| `agent` | To run an agent | Direct `aka.submit()` / direct-package JSON defaults to `{"runtime": "claude"}` (`agent={}` disables autonomous authoring). Normalized `task.json` (with `"adapter"`) omits the agent unless `"agent"` is explicitly set (`claude`, `codex`, `antigravity`, or `pi`). |
+| `agent` | To run an agent | Supports `runtime` (`claude`, `codex`, `antigravity` — resolves `antigravity` or `agy` — or `pi`), plus optional `model`, `reasoning_effort`, `provider`, and `profile` (`~/.atrex/aka-agents.json`). Direct `aka.submit()` / direct-package JSON defaults to `{"runtime": "claude"}` (`agent={}` disables autonomous authoring); normalized `task.json` (with `"adapter"`) omits the agent unless `"agent"` is explicitly set. |
+| `budget` | Optional | Positive ints for `episodes`, `evaluations`, `executions`, `tokens`. **Defaults to `episodes=1, evaluations=100, executions=100`**; hitting any cap stops the task (`budget_exhausted`), so set high `evaluations`/`executions` if you only want to cap by `episodes`. |
+| `notes` | Optional | Extra optimization guidance or constraints (e.g. file-size limits, prioritized shapes) passed to every research episode. |
 
 Once a reusable `contract` package exists (or you point at an existing Atrex-Bench operator directory), starting a new run only needs swapping `baseline`/`seed` and `workload`.
+
+**Preflight before submitting:** verify `aka` is installed, the chosen `agent.runtime` CLI (`claude`, `codex`, `agy`/`antigravity`, or `pi`) is on `PATH` and signed in, and (for Agate) `atrex-gateway-client` + `~/.atrex/config.json` are configured. Note that `--key` is idempotent: modifying task inputs requires a new key.
 
 ### Option A: Custom command contract (local, Pod, or Agate)
 
@@ -106,6 +116,11 @@ If your operator already follows the Atrex-Bench layout (`reference.py`, `input.
   "budget": {"episodes": 5, "evaluations": 40, "executions": 80}
 }
 ```
+
+Common `atrex-bench` `config` options:
+- `entry` defaults to `kernel.py` (exporting `Model`) — set `"entry": "solution.py"` if your source file is `solution.py`.
+- `lock_clocks` defaults to `true` — set `"lock_clocks": false` on GPUs that do not support clock locking.
+- For slow builds or long benchmarks, increase `target.timeout_s`, `config.options.timeout_s`, and `config.runner_overrides` (`candidate_timeout_s`, `compile_timeout_s`, `perf_timeout_s`).
 
 ### Manage tasks via CLI
 
