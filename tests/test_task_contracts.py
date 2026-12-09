@@ -1315,6 +1315,10 @@ class Module:
 
     def test_results_and_measure_include_shape_comparison_and_parent_feedback(self):
         from aka.light.tasks.runtime import TaskRuntime, invoke
+        (self.contract / "shapes.json").write_text(json.dumps({
+            "s0": {"init_kwargs": {"bk": 128}, "input_kwargs": {"m": 16}},
+            "s1": {"init_kwargs": {"bk": 128}, "input_kwargs": {"m": 64}},
+        }))
         self.spec["objective"] = {"metrics": [{"name": "latency_geomean", "unit": "us", "direction": "minimize"}]}
         self.write_spec()
         task_id = self.service.submit(self.spec_path, idempotency_key="lat-compare", start=False)["id"]
@@ -1347,6 +1351,7 @@ class Module:
              patch("aka.light.tasks.execution.execute", return_value=receipt):
             measured = invoke("measure", {})
             self.assertIn("comparison", measured)
+            self.assertEqual(measured["comparison"]["shape_header"], "(init.bk, m)")
             self.assertTrue(measured["comparison"]["is_new_best"])
             self.assertAlmostEqual(measured["comparison"]["speedup_vs_baseline"], 2.828, places=2)
             self.assertEqual(len(measured["comparison"]["shapes"]), 2)
@@ -1354,6 +1359,7 @@ class Module:
             invoke("submit-candidate", {"evaluation_id": measured["id"]})
             summary = invoke("results", {"summary": True})
             self.assertIn("shape_comparison", summary)
+            self.assertEqual(summary["shape_comparison"]["shape_header"], "(init.bk, m)")
             self.assertAlmostEqual(summary["shape_comparison"]["speedup_vs_baseline"], 2.828, places=2)
             self.assertEqual(summary["parent_feedback"][0]["note"], "prioritize s1")
 

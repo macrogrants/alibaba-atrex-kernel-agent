@@ -756,9 +756,10 @@ class TaskService:
                                 base_gm = aggregate(parsed_base, base_cases)
                             break
                 best_gm = aggregate(best_parsed, best_cases)
-                _, labels = shape_column(self.directory(task_id) / "contract", best_cases)
+                heading, labels = shape_column(self.directory(task_id) / "contract", best_cases)
                 comp = {
                     "best_geomean_us": round(best_gm, 3),
+                    **({"shape_header": heading} if heading != "Shape" else {}),
                     "shapes": [
                         {
                             "case": key,
@@ -817,10 +818,11 @@ class TaskService:
             if best_cases:
                 best_gm = aggregate(parsed_best, best_cases)
             is_new_best = best_row["id"] == evaluation_record["id"]
-        _, labels = shape_column(self.directory(task_id) / "contract", cur_cases)
+        heading, labels = shape_column(self.directory(task_id) / "contract", cur_cases)
         result = {
             "current_geomean_us": round(cur_gm, 3),
             "is_new_best": is_new_best,
+            **({"shape_header": heading} if heading != "Shape" else {}),
             "shapes": [
                 {
                     "case": key,
