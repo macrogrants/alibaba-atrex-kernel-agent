@@ -24,6 +24,62 @@ def assessment(value):
     return Assessment(**{**value, "metrics": tuple(Metric(**m) for m in value.get("metrics", []))})
 
 
+_NOISY_RESEARCH_PATTERNS = (
+    "*.ncu-rep",
+    "*.ncu-rep.gz",
+    "*.nsys-rep",
+    "*.nsys-rep.gz",
+    "scratch/research-log.md",
+    "scratch/*.log",
+)
+_SCRATCH_PRUNE_FILE_THRESHOLD = 8
+_SCRATCH_PRUNE_BYTES_THRESHOLD = 256 * 1024
+_SCRATCH_HELPER_EXTS = (".h", ".hpp", ".cuh", ".json")
+_SCRATCH_HELPER_MAX_BYTES = 128 * 1024
+
+
+def _select_research_files(workspace, research, cache_config):
+    from fnmatch import fnmatch
+    from aka.light.execution.package import decode_files
+
+    if research.get("source_mode") == "explicit":
+        return decode_files(research["files"])
+    files = tree(workspace, include_scratch=True)
+    files = {name: data for name, data in files.items()
+             if not any(fnmatch(name, pattern) for pattern in _NOISY_RESEARCH_PATTERNS)}
+    scratch = {name: data for name, data in files.items() if name.startswith("scratch/")}
+    if (cache_config.get("research_inputs") != "all"
+            and (len(scratch) > _SCRATCH_PRUNE_FILE_THRESHOLD
+                 or sum(len(data) for data in scratch.values()) > _SCRATCH_PRUNE_BYTES_THRESHOLD)):
+        argv = research.get("argv") or []
+        argv_text = "\n".join(str(part) for part in argv)
+        normalized_tokens = {str(part).removeprefix("./") for part in argv}
+        referenced = {name for name in scratch if name in normalized_tokens or name in argv_text}
+        keep = set(referenced)
+        if referenced:
+            ref_texts = []
+            for name in referenced:
+                try:
+                    ref_texts.append(scratch[name].decode("utf-8", errors="ignore"))
+                except Exception:
+                    pass
+            combined = "\n".join(ref_texts)
+            helper_bytes = 0
+            for name, data in sorted(scratch.items()):
+                if name in keep:
+                    continue
+                basename = Path(name).name
+                stem = Path(name).stem
+                if name in combined or basename in combined or (len(stem) >= 4 and stem in combined):
+                    keep.add(name)
+                elif name.endswith(_SCRATCH_HELPER_EXTS) and helper_bytes + len(data) <= _SCRATCH_HELPER_MAX_BYTES:
+                    keep.add(name)
+                    helper_bytes += len(data)
+        files = {name: data for name, data in files.items() if not name.startswith("scratch/") or name in keep}
+    files.update(decode_files(research["files"]))
+    return files
+
+
 @contextmanager
 def exclusive(path, *, wait=False):
     with Path(path).open("a") as lock:
@@ -141,10 +197,15 @@ class TaskService:
     def status(self, task_id):
         task = self.store.task(task_id)
         with self.store.connect() as db:
-            count = db.execute("SELECT count(*) FROM evaluations WHERE task_id=? AND role!='research'", (task_id,)).fetchone()[0]
-            executions = db.execute("SELECT count(*) FROM evaluations WHERE task_id=? AND role='research'", (task_id,)).fetchone()[0]
+            counts = db.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN role!='research' AND NOT (state='finished' AND COALESCE(json_extract(receipt,'$.payload.submission_not_admitted'),0)=1) THEN 1 ELSE 0 END), 0) AS evals,
+                    COALESCE(SUM(CASE WHEN role='research' AND NOT (state='finished' AND COALESCE(json_extract(receipt,'$.payload.submission_not_admitted'),0)=1) THEN 1 ELSE 0 END), 0) AS execs,
+                    COALESCE(SUM(CASE WHEN state!='finished' THEN 1 ELSE 0 END), 0) AS pending
+                FROM evaluations WHERE task_id=?
+            """, (task_id,)).fetchone()
+            count, executions, pending = counts["evals"], counts["execs"], counts["pending"]
             submissions = db.execute("SELECT count(*) FROM submissions WHERE task_id=?", (task_id,)).fetchone()[0]
-            pending = db.execute("SELECT count(*) FROM evaluations WHERE task_id=? AND state!='finished'", (task_id,)).fetchone()[0]
         if task["state"] in {"pausing", "cancelling"} and not pending:
             try:
                 with exclusive(self.directory(task_id) / "worker.lock"):
@@ -304,6 +365,28 @@ class TaskService:
         return {'artifact_id':artifact_id,'bytes':len(data),'offset':offset,
                 'base64':base64.b64encode(data[offset:offset+size]).decode()}
 
+    def abandon_unadmitted_research(self, task_id, evaluation_id):
+        """Finalize a stale research row that failed before remote job acceptance."""
+        root = self.directory(task_id)
+        with exclusive(root / "measurement.lock", wait=True):
+            record = self.store.evaluation(evaluation_id)
+            if record["task_id"] != task_id or record["role"] != "research":
+                raise ValueError("Evaluation is not a research execution of this task")
+            if record["state"] == "finished" or record["job_id"] or record["receipt"]:
+                return record
+            receipt = ExecutionReceipt("failed", {
+                "submission_not_admitted": True,
+                "error": {"code": "infra/submission_interrupted", "message": "Research submission interrupted before job acceptance"},
+            })
+            result = Assessment("unknown", False, reason="Research submission interrupted before job acceptance",
+                                failure_kind="infrastructure")
+            with self.store.transaction() as db:
+                db.execute("UPDATE evaluations SET state='finished',receipt=?,assessment=? WHERE id=?",
+                           (document(asdict(receipt)), document(asdict(result)), evaluation_id))
+                self.store.emit(db, task_id, "evaluation_finished", {
+                    "evaluation_id": evaluation_id, "verdict": result.verdict, "complete": False, "eligible": False})
+            return self.store.evaluation(evaluation_id)
+
     def measure(self, task_id, *, role="candidate", scope="acceptance", evaluation_id=None, _research=None, _wait=False):
         if role not in {"candidate", "baseline"}:
             raise ValueError("Measurement role must be candidate or baseline")
@@ -331,24 +414,19 @@ class TaskService:
                 if record["state"] in {"unknown", "submitting", "running"} and not record["job_id"] and not record["receipt"]:
                     if spec['target']['backend']=='remote' and spec['target'].get('config',{}).get('uid'):
                         recover_unrecorded = True
+                    elif spec['target']['backend'] == 'agate' and task["control"] == "run":
+                        # Agate submissions carry a deterministic idempotency_key (evaluation_id or
+                        # persisted OSS wire digest), so retrying under active run control is idempotent.
+                        pass
                     else:
                         raise ValueError("Submission outcome is unknown; inspect the original idempotency key before recovery")
                 candidate_id, revision, scope, role = (record[k] for k in ("candidate_id", "revision", "scope", "role"))
                 plan = EvaluationPlan(**record["plan"])
             else:
                 if _research is not None:
-                    from aka.light.execution.package import decode_files
                     role, scope = "research", "research"
-                    files = ({} if _research.get('source_mode')=='explicit' else tree(root / "workspace", include_scratch=True))
-                    cache=spec['target'].get('config',{}).get('cache',{})
-                    if cache.get('mode','cas')=='cas' and cache.get('research_inputs')=='code':
-                        # Explicit --input entries are applied after this filter.
-                        # Scratch scripts and A/B references remain real inputs.
-                        from fnmatch import fnmatch
-                        patterns=['*.ncu-rep','*.ncu-rep.gz','*.nsys-rep','*.nsys-rep.gz',
-                                  'scratch/research-log.md','scratch/*.log']
-                        files={name:data for name,data in files.items() if not any(fnmatch(name,p) for p in patterns)}
-                    files.update(decode_files(_research["files"]))
+                    cache = spec['target'].get('config', {}).get('cache', {})
+                    files = _select_research_files(root / "workspace", _research, cache)
                     revision = "research:" + identity(files)
                 elif role == "candidate":
                     revision, files = committed_source(root / "workspace")
@@ -359,10 +437,11 @@ class TaskService:
                 source = root / "sources" / candidate_id
                 from .content import atomic_snapshot
                 target_config=spec['target'].get('config',{})
-                use_content=spec['target'].get('backend')=='remote' and 'cache' in target_config and target_config['cache'].get('mode','cas')=='cas'
-                if use_content and not source.exists():
+                use_content=target_config.get('cache',{}).get('mode','cas')!='inline'
+                if use_content:
                     from aka.light.execution.remote_cache import Store as ContentStore
-                    store=ContentStore(self.root/'content-v2');mid=store.put_files(files);store.materialize(mid,source)
+                    store=ContentStore(self.root/'content-v2');mid=store.put_files(files)
+                    if not source.exists():store.materialize(mid,source)
                 else:atomic_snapshot(source, files, include_ignored=role=='research')
                 context = TaskContext(root / "contract", source, spec.get("config", {}), spec["target"], scope)
                 from aka.light.execution.package import encode_files, with_bench
@@ -387,8 +466,11 @@ class TaskService:
                 validate_plan(plan, spec["target"])
                 evaluation_id = "eval-" + uuid.uuid4().hex
                 with self.store.transaction() as db:
-                    count = db.execute("SELECT count(*) FROM evaluations WHERE task_id=? AND (role='research')=?",
-                                       (task_id, role == "research")).fetchone()[0]
+                    count = db.execute("""
+                        SELECT count(*) FROM evaluations
+                        WHERE task_id=? AND (role='research')=?
+                          AND NOT (state='finished' AND COALESCE(json_extract(receipt,'$.payload.submission_not_admitted'),0)=1)
+                    """, (task_id, role == "research")).fetchone()[0]
                     budget_key = "executions" if role == "research" else "evaluations"
                     if count >= spec.get("budget", {}).get(budget_key, 100):
                         raise ValueError(f"Task {budget_key} budget exhausted")
@@ -545,9 +627,10 @@ class TaskService:
             if match is None:
                 raise ValueError("Unknown evaluation")
             return {"task_id": task_id, "evaluation": match}
+        eval_by_id = {row["id"]: row for row in evaluation_rows}
         values = []
         for row in rows:
-            record = self.store.evaluation(row["evaluation_id"])
+            record = eval_by_id.get(row["evaluation_id"]) or self.store.evaluation(row["evaluation_id"])
             values.append({**row, "assessment": record["assessment"]})
         if candidate_id is not None:
             match = next((row for row in values if row["id"] == candidate_id), None)

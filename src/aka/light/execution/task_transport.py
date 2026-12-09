@@ -2,6 +2,7 @@
 from __future__ import annotations
 import subprocess
 import os
+import random
 import signal
 import time
 from pathlib import Path
@@ -28,7 +29,54 @@ def gateway_client(target):
     from atrex_gateway_client.client import Client
     url, auth = _resolve(SimpleNamespace(url=target.get("url"), profile=target.get("profile", "prod"),
                                         token=None, ak=None, sk=None))
-    return Client(url, auth=auth, timeout=45, transport_retries=1)
+    return Client(url, auth=auth, timeout=45, transport_retries=2)
+
+
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _is_transient_gateway_error(error):
+    import importlib
+    import sys
+    gw_errors = sys.modules.get("atrex_gateway_client.errors")
+    if gw_errors is None:
+        try:
+            gw_errors = importlib.import_module("atrex_gateway_client.errors")
+        except ImportError:
+            return False
+    gateway_error = getattr(gw_errors, "GatewayError", None)
+    transport_error = getattr(gw_errors, "TransportError", None)
+    if transport_error is not None and isinstance(error, transport_error):
+        return True
+    if gateway_error is not None and isinstance(error, gateway_error):
+        return getattr(error, "status", None) in _TRANSIENT_HTTP_STATUSES
+    return False
+
+
+def _retry_delay(error, attempt, *, base_delay=1.0, max_delay=30.0):
+    retry_after = getattr(error, "retry_after_s", None)
+    if isinstance(retry_after, (int, float)) and retry_after > 0:
+        floor = min(max_delay, float(retry_after))
+    else:
+        floor = min(max_delay, base_delay * (2 ** attempt))
+    return random.uniform(floor * 0.5, min(max_delay, floor * 1.5))
+
+
+def _call_with_retry(fn, *, control, deadline, max_retries=5, base_delay=1.0, max_delay=30.0):
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as error:
+            if not _is_transient_gateway_error(error) or attempt >= max_retries:
+                raise
+            if control() != "run":
+                raise
+            delay = _retry_delay(error, attempt, base_delay=base_delay, max_delay=max_delay)
+            if time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            if control() != "run":
+                raise
 
 
 def execute(plan, target, directory, evaluation_id, previous_job, on_job, control, *, recover_unrecorded=False):
@@ -43,27 +91,37 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
         from aka.light.execution.task import TaskExecutor
         from importlib.metadata import entry_points
         # Keep persisted transport handles/artifacts out of recovered source inputs.
-        workspace = Path(directory) / "input" if target["backend"] == "remote" else Path(directory)
+        workspace = Path(directory) / "input" if target["backend"] == "remote" or request.get("files_ref") else Path(directory)
+        runtime = decode_files(request["runtime_files"]) if "runtime_files" in request else None
         if request.get('files_ref'):
             from .remote_cache import Store
             directory=Path(directory)
             if directory.parent.name!='evaluations' or directory.parents[2].name!='tasks':raise ValueError('Content reference outside a task evaluation')
             store=Store(directory.parents[3]/'content-v2')
             declared_files=store.files(request['files_ref'])
-            if not workspace.exists():store.materialize(request['files_ref'],workspace)
+            if not workspace.exists():
+                store.materialize(request['files_ref'],workspace)
+                if runtime and target["backend"] != "remote":
+                    materialize(workspace, runtime)
             else:
                 from aka.light.tasks.content import identity,tree
-                if identity(tree(workspace,include_ignored=True,allow_empty=True))!=identity(declared_files):raise ValueError('Frozen execution input changed')
+                actual=identity(tree(workspace,include_ignored=True,allow_empty=True))
+                expected={identity(declared_files)}
+                if runtime and target["backend"] != "remote":
+                    expected.add(identity({**declared_files, **runtime}))
+                if actual not in expected:
+                    raise ValueError('Frozen execution input changed')
+                if runtime and target["backend"] != "remote" and actual == identity(declared_files):
+                    materialize(workspace, runtime)
         else:
             declared_files = decode_files(request["files"])
             materialize(workspace, declared_files)
+            if runtime and target["backend"] != "remote":
+                materialize(workspace, runtime)
         environment = dict(request.get("environment", {}))
-        if "runtime_files" in request:
-            runtime = decode_files(request["runtime_files"])
+        if runtime is not None:
             if target["backend"] == "remote":
                 declared_files.update(runtime)
-            else:
-                materialize(workspace, runtime)
             defaults = os.environ if target["backend"] == "local" else target.get("config", {}).get("environment", {})
             path = environment.get("PYTHONPATH", defaults.get("PYTHONPATH", ""))
             environment["PYTHONPATH"] = ":".join(filter(None, (request["runtime_path"], path)))
@@ -124,7 +182,9 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
     if target["backend"] != "agate":
         raise ValueError("Native vendor plans require the Agate backend")
     client = gateway_client(target)
+    request_timeout = max(60.0, float(target.get("timeout_s", 600)))
     if not previous_job:
+        submit_deadline = time.monotonic() + min(request_timeout, 120.0)
         request["idempotency_key"] = evaluation_id
         request["spec"] = {**request.get("spec", {}), "target_hardware": [target["gpu"]],
                            "num_gpus": target.get("num_gpus", 1)}
@@ -135,13 +195,27 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
             with tempfile.NamedTemporaryFile() as stream:
                 stream.write(data)
                 stream.flush()
-                client.upload_file(url, stream.name)
-        request = uploaded_request(request, evaluation_id, kind=plan.kind, state_directory=directory,
-            json_call=lambda method, path, body, timeout: client.prepare_uploads(
-                target["gpu"], body["files"], kind=plan.kind, num_gpus=target.get("num_gpus", 1)),
-            upload=upload)
+                _call_with_retry(lambda: client.upload_file(url, stream.name),
+                                 control=control, deadline=submit_deadline)
         try:
-            accepted = client.submit_job(plan.kind, request)
+            request = uploaded_request(request, evaluation_id, kind=plan.kind, state_directory=directory,
+                json_call=lambda method, path, body, timeout: _call_with_retry(
+                    lambda: client.prepare_uploads(
+                        target["gpu"], body["files"], kind=plan.kind, num_gpus=target.get("num_gpus", 1)),
+                    control=control, deadline=submit_deadline),
+                upload=upload)
+        except Exception as error:
+            if not _is_transient_gateway_error(error):
+                raise
+            if control() == "cancel":
+                return ExecutionReceipt("cancelled", {"reason": "Stopped during upload before execution admission"})
+            return ExecutionReceipt("failed", {
+                "submission_not_admitted": True,
+                "error": {"code": "infra/upload_failed", "message": str(error)},
+            })
+        try:
+            accepted = _call_with_retry(lambda: client.submit_job(plan.kind, request),
+                                        control=control, deadline=submit_deadline)
         except Exception as error:
             from atrex_gateway_client.errors import GatewayError
             if not isinstance(error, GatewayError) or error.status not in {400, 422}:
@@ -154,12 +228,27 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
         previous_job = accepted["job_id"]
         on_job(previous_job)
     cancelled = False
+    poll_errors = 0
     while True:
         if control() == "cancel" and not cancelled:
-            client.cancel_job(previous_job)
+            try:
+                _call_with_retry(lambda: client.cancel_job(previous_job),
+                                 control=lambda: "run", deadline=time.monotonic() + 30.0, max_retries=3)
+            except Exception as error:
+                if not _is_transient_gateway_error(error):
+                    raise
             cancelled = True
         # Short status reads survive proxies that time out held long-poll responses.
-        raw = client.get_job(previous_job, wait=False)
+        try:
+            raw = client.get_job(previous_job, wait=False)
+            poll_errors = 0
+        except Exception as error:
+            if not _is_transient_gateway_error(error) or poll_errors >= 10:
+                raise
+            delay = _retry_delay(error, poll_errors, base_delay=1.0, max_delay=15.0)
+            poll_errors += 1
+            time.sleep(delay)
+            continue
         state = raw.get("status")
         if state not in {"succeeded", "failed", "cancelled", "canceled", "timeout"}:
             time.sleep(3)

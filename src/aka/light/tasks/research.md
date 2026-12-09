@@ -14,4 +14,4 @@ Run these commands from the candidate workspace. They use the current task. If `
 - `aka cancel ID` cancels a single in-flight `execution`, `case` or `measure` operation by its `execution_id` or `evaluation_id` without cancelling the task.
 - `aka submit-candidate --evaluation-id ID` publishes the candidate using the `id` from a passing full `aka measure` evaluation.
 
-Keep research notes in scratch/. After publishing, continue optimizing in the same workspace. The parent decides which candidate to adopt.
+Keep research notes in scratch/ and reuse or overwrite probe script filenames (e.g. scratch/probe.py) instead of accumulating dozens of numbered scripts. After publishing, continue optimizing in the same workspace. The parent decides which candidate to adopt.

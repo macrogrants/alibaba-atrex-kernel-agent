@@ -87,8 +87,11 @@ def run(root, task_id, *, agent_factory=None):
             # Recover known remote jobs by ID. Never silently launch a second evaluation.
             with service.store.connect() as db:
                 pending = [dict(r) for r in db.execute(
-                    "SELECT * FROM evaluations WHERE task_id=? AND state!='finished' ORDER BY created", (task_id,))]
+                    "SELECT id, role, state, job_id, receipt FROM evaluations WHERE task_id=? AND state!='finished' ORDER BY created", (task_id,))]
             for row in pending:
+                if row["role"] == "research" and not row["job_id"] and not row["receipt"] and row["state"] in {"prepared", "submitting", "unknown"}:
+                    service.abandon_unadmitted_research(task_id, row["id"])
+                    continue
                 service.measure(task_id, evaluation_id=row["id"], _wait=True)
             control = service.store.task(task_id)["control"]
             if control != "run":

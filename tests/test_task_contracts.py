@@ -1195,6 +1195,54 @@ class Module:
         self.assertEqual(len(commands), 2)
         self.assertEqual(len(job.results()["candidates"]), 1)
 
+    def test_worker_recovery_abandons_unadmitted_research_and_replays_agate_idempotently(self):
+        self.spec["target"] = {"backend": "agate", "gpu": "H100"}
+        self.write_spec()
+        task = self.service.submit(self.spec_path, idempotency_key="agate-recover", start=False)["id"]
+        with patch("aka.light.tasks.execution.execute", side_effect=TimeoutError("503 during dev submit")):
+            with self.assertRaises(TimeoutError):
+                self.service.command(task, argv=["python3", "-c", "print(1)"])
+        with patch("aka.light.tasks.execution.execute", side_effect=TimeoutError("503 during baseline submit")):
+            with self.assertRaises(TimeoutError):
+                self.service.measure(task, role="baseline")
+        ok_receipt = ExecutionReceipt("completed", {
+            "stdout": 'AKA_TASK_RESULT={"verdict":"pass","complete":true,"environment":"h100","metrics":[{"name":"cost","unit":"units","value":1}]}\n',
+        }, "ev-ok")
+        with patch("aka.light.tasks.execution.execute", return_value=ok_receipt) as execute:
+            run(self.service.root, task)
+        self.assertEqual(execute.call_count, 2)  # Recovered baseline + initial candidate; abandoned research NOT replayed.
+        status = self.service.status(task)
+        self.assertEqual(status["state"], "awaiting_candidate")
+        self.assertEqual(status["executions"], 0)  # Unadmitted research does not burn execution budget.
+        self.assertEqual(status["candidates"], 1)
+
+    def test_research_scratch_pruning_cas_plan_and_wal_indexes(self):
+        from aka.light.tasks.content import materialize
+        from aka.light.execution.remote_cache import Store as ContentStore
+        with self.service.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_evaluations_task_role_state", indexes)
+        workspace = self.service.directory(self.task) / "workspace"
+        extra = {f"scratch/bench_v{i}.py": f"print({i})\n".encode() for i in range(1, 15)}
+        extra["scratch/helper_lib.py"] = b"VALUE = 42\n"
+        extra["scratch/bench_v15.py"] = b"import helper_lib\nprint(helper_lib.VALUE)\n"
+        extra["scratch/research-log.md"] = b"notes\n"
+        materialize(workspace, extra)
+        receipt = ExecutionReceipt("completed", {"stdout": "42\n", "exit_code": 0}, "local-ok")
+        with patch("aka.light.tasks.execution.execute", return_value=receipt):
+            out = self.service.command(self.task, argv=["python3", "scratch/bench_v15.py"])
+        record = self.service.store.evaluation(out["execution_id"])
+        req = record["plan"]["request"]
+        self.assertNotIn("files", req)
+        self.assertIn("files_ref", req)
+        packaged = ContentStore(self.service.root / "content-v2").files(req["files_ref"])
+        self.assertIn("compute.py", packaged)
+        self.assertIn("scratch/bench_v15.py", packaged)
+        self.assertIn("scratch/helper_lib.py", packaged)
+        self.assertNotIn("scratch/bench_v1.py", packaged)
+        self.assertNotIn("scratch/research-log.md", packaged)
+
 
 class ExecutionRouteTests(unittest.TestCase):
     def test_rejected_declaration_is_failed_but_ambiguous_submission_is_not_replayed(self):
@@ -1202,8 +1250,9 @@ class ExecutionRouteTests(unittest.TestCase):
         class GatewayError(Exception):
             def __init__(self, status):
                 self.status, self.reason, self.details, self.payload = status, "invalid_source", {"field": "candidate"}, {"status": status}
-        with patch.dict(sys.modules, {"atrex_gateway_client.errors": SimpleNamespace(GatewayError=GatewayError)}):
-            for status in (400, 422, 503, None):
+        with patch.dict(sys.modules, {"atrex_gateway_client.errors": SimpleNamespace(GatewayError=GatewayError)}), \
+             patch("aka.light.execution.task_transport.time.sleep"):
+            for status in (400, 422, 500, 503, None):
                 with self.subTest(status=status), patch("aka.light.execution.task_transport.gateway_client") as factory:
                     client = factory.return_value
                     client.submit_job.side_effect = GatewayError(status)
@@ -1214,11 +1263,49 @@ class ExecutionRouteTests(unittest.TestCase):
                         receipt = execute(*args)
                         self.assertEqual(receipt.status, "failed")
                         self.assertEqual(receipt.payload["error"]["details"], {"field": "candidate"})
+                        self.assertEqual(client.submit_job.call_count, 1)
+                    elif status == 503:
+                        with self.assertRaises(GatewayError):
+                            execute(*args)
+                        self.assertGreater(client.submit_job.call_count, 1)
                     else:
                         with self.assertRaises(GatewayError):
                             execute(*args)
-                    self.assertEqual(client.submit_job.call_count, 1)
+                        self.assertEqual(client.submit_job.call_count, 1)
                     client.get_job.assert_not_called()
+
+    def test_agate_transient_503_retries_uploads_submit_and_poll_and_fails_cleanly_before_admission(self):
+        from aka.light.execution.task_transport import execute
+        class GatewayError(Exception):
+            def __init__(self, status):
+                self.status, self.reason, self.details, self.payload = status, "unavailable", {}, {"status": status}
+        with patch.dict(sys.modules, {"atrex_gateway_client.errors": SimpleNamespace(GatewayError=GatewayError)}), \
+             patch("aka.light.execution.task_transport.time.sleep"):
+            # Transient 503 on submit_job and get_job succeeds idempotently on retry.
+            with patch("aka.light.execution.task_transport.gateway_client") as factory:
+                client = factory.return_value
+                client.submit_job.side_effect = [GatewayError(503), GatewayError(502), {"job_id": "dv-retry"}]
+                client.get_job.side_effect = [GatewayError(503), {"status": "succeeded", "command_ok": True, "result": {"stdout": "ok"}}]
+                jobs = []
+                receipt = execute(EvaluationPlan("dev", {"command": "echo ok", "files": {}}),
+                                  {"backend": "agate", "gpu": "H100"}, Path("unused"), "eval-retry", "",
+                                  jobs.append, lambda: "run")
+                self.assertEqual(receipt.status, "completed")
+                self.assertEqual(jobs, ["dv-retry"])
+                self.assertEqual(client.submit_job.call_count, 3)
+                self.assertEqual(client.get_job.call_count, 2)
+            # Exhausted 503 on prepare_uploads never submitted a job -> clean failed receipt with submission_not_admitted.
+            with tempfile.TemporaryDirectory() as tmp, patch("aka.light.execution.task_transport.gateway_client") as factory:
+                client = factory.return_value
+                client.prepare_uploads.side_effect = GatewayError(503)
+                big = {"big.py": "x" * (130 * 1024)}
+                receipt = execute(EvaluationPlan("dev", {"command": "echo ok", "files": big}),
+                                  {"backend": "agate", "gpu": "H100"}, Path(tmp), "eval-upload-503", "",
+                                  lambda _: self.fail("should not submit"), lambda: "run")
+                self.assertEqual(receipt.status, "failed")
+                self.assertTrue(receipt.payload.get("submission_not_admitted"))
+                self.assertEqual(receipt.payload["error"]["code"], "infra/upload_failed")
+                client.submit_job.assert_not_called()
 
     def test_binary_archive_transport_reuses_saved_upload(self):
         from aka.light.evaluation.source_transport import uploaded_request

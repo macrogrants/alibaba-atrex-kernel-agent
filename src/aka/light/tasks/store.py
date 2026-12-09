@@ -21,6 +21,8 @@ class Store:
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript('''
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, manifest TEXT NOT NULL,
@@ -40,6 +42,16 @@ class Store:
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
                 evaluation_id TEXT NOT NULL, revision TEXT NOT NULL, created REAL NOT NULL,
                 UNIQUE(task_id, evaluation_id));
+            CREATE INDEX IF NOT EXISTS idx_evaluations_task_role_state
+                ON evaluations(task_id, role, state, created);
+            CREATE INDEX IF NOT EXISTS idx_evaluations_task_created
+                ON evaluations(task_id, created, id);
+            CREATE INDEX IF NOT EXISTS idx_events_task_seq
+                ON events(task_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_events_task_kind_seq
+                ON events(task_id, kind, seq);
+            CREATE INDEX IF NOT EXISTS idx_submissions_task_created
+                ON submissions(task_id, created, id);
             ''')
 
     def connect(self):
