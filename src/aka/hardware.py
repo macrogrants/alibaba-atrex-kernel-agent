@@ -198,6 +198,51 @@ def extract_hardware_info(stdout: str) -> dict | None:
     return None
 
 
+def hardware_info_from_environment(env: dict | None) -> dict | None:
+    """Normalize gateway/Atrex-Bench runtime environment dicts into format_hardware() fields."""
+    if not isinstance(env, dict) or not env:
+        return None
+    info: dict = {}
+    gpu_name = env.get("device_name") or env.get("gpu_name")
+    if isinstance(gpu_name, str) and gpu_name.strip():
+        info["device_name"] = gpu_name.strip()
+    arch = env.get("arch") or env.get("gpu_arch")
+    if isinstance(arch, str) and arch.strip():
+        info["arch"] = arch.strip()
+    for dst, srcs in (
+        ("sm_count", ("sm_count", "multi_processor_count")),
+        ("warp_size", ("warp_size",)),
+        ("gpu_count", ("gpu_count",)),
+        ("max_sm_clock_mhz", ("max_sm_clock_mhz", "clock_sm_max_mhz")),
+    ):
+        for src in srcs:
+            val = env.get(src)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                info[dst] = round(val)
+                break
+    for dst in ("total_memory_gib", "l2_cache_mib", "shared_memory_per_block_kib",
+                "shared_memory_per_sm_kib", "memory_bandwidth_gb_s"):
+        val = env.get(dst)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            info[dst] = round(float(val), 1)
+    if "total_memory_gib" not in info:
+        mem_mb = env.get("memory_total_mb")
+        if isinstance(mem_mb, (int, float)) and not isinstance(mem_mb, bool) and mem_mb > 0:
+            info["total_memory_gib"] = round(float(mem_mb) / 1024.0, 1)
+    for dst in ("driver_version", "torch_version", "triton_version"):
+        val = env.get(dst)
+        if isinstance(val, str) and val.strip():
+            info[dst] = val.strip()
+    backend = str(env.get("accelerator_backend") or "").lower()
+    cuda_ver = env.get("cuda_version") or (env.get("runtime_version") if backend != "rocm" else None)
+    rocm_ver = env.get("rocm_version") or (env.get("runtime_version") if backend == "rocm" else None)
+    if isinstance(cuda_ver, str) and cuda_ver.strip():
+        info["cuda_version"] = cuda_ver.strip()
+    if isinstance(rocm_ver, str) and rocm_ver.strip():
+        info["rocm_version"] = rocm_ver.strip()
+    return info or None
+
+
 def format_hardware(info: dict | None, target: dict | None = None) -> str:
     """Render target hardware specifications as concise plain language for the initial prompt."""
     data = dict(info or {})
@@ -249,6 +294,8 @@ def format_hardware(info: dict | None, target: dict | None = None) -> str:
         runtime_parts.append(f"ROCm {data['rocm_version']}")
     if data.get("torch_version"):
         runtime_parts.append(f"PyTorch {data['torch_version']}")
+    if data.get("triton_version"):
+        runtime_parts.append(f"Triton {data['triton_version']}")
     if runtime_parts:
         lines.append("- Runtime: " + ", ".join(runtime_parts))
 

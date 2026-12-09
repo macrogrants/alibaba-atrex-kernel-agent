@@ -11,11 +11,22 @@ from .runtime import invoke
 from .service import TaskService
 
 
-def case_recipe(read_file):
+def case_recipe(read_file, *, adapter=None, config=None):
     try:
         recipe = json.loads(read_file("case.json"))
     except (FileNotFoundError, KeyError) as error:
-        raise ValueError("This contract has no single-case entry (contract/case.json)") from error
+        if adapter != "atrex-bench":
+            raise ValueError("This contract has no single-case entry (contract/case.json)") from error
+        try:
+            cases = json.loads(read_file("shapes.json"))
+        except (FileNotFoundError, KeyError) as shapes_error:
+            raise ValueError("Atrex-Bench single-case execution requires contract/shapes.json") from shapes_error
+        if not isinstance(cases, dict) or not cases or not all(cases):
+            raise ValueError("The case catalog must map nonempty case IDs to workload descriptors")
+        entry = (config or {}).get("entry", "kernel.py")
+        command = ["python3", "aka_atrex_case.py", "--contract", "{contract}",
+                   "--candidate", "{candidate}", "--case-id", "{case_id}", "--entry", entry]
+        return command, cases, False
     command = recipe.get("command") if isinstance(recipe, dict) else None
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         raise ValueError("case.json requires a command argv")
@@ -50,7 +61,8 @@ def run_case(service, task_id, *, case_id=None, list_only=False, source="candida
     contract = tree(root / "contract")
     if identity(contract) != spec["content"]["contract"]:
         raise ValueError("Frozen contract content changed")
-    template, cases, legacy = case_recipe(contract.__getitem__)
+    builtin_atrex = "case.json" not in contract and spec.get("adapter") == "atrex-bench"
+    template, cases, legacy = case_recipe(contract.__getitem__, adapter=spec.get("adapter"), config=spec.get("config"))
     if list_only:
         if case_id is not None:
             raise ValueError("Listing cases takes no selector")
@@ -72,6 +84,8 @@ def run_case(service, task_id, *, case_id=None, list_only=False, source="candida
     inputs = {"contract/" + k: v for k, v in contract.items()}
     inputs.update({"candidate/" + k: v for k, v in files.items()})
     inputs["aka_case_runner.py"] = Path(__file__).with_name("case_runner.py").read_bytes()
+    if builtin_atrex:
+        inputs["aka_atrex_case.py"] = Path(__file__).with_name("atrex_case_harness.py").read_bytes()
     outputs = [] if mode == "measure" else ["aka-case.ncu-rep"]
     if mode == "profile":
         outputs.append("aka-case.profile.txt")
@@ -79,7 +93,13 @@ def run_case(service, task_id, *, case_id=None, list_only=False, source="candida
         outputs.append("aka-case.sass.txt")
     environment = {"PYTHONPATH": "candidate", **spec["config"].get("environment", {}),
                    "AKA_CASE_ID": case_id, "AKA_CASE_MODE": mode}
+    overrides = spec.get("config", {}).get("runner_overrides", {})
+    if isinstance(overrides, dict) and isinstance(overrides.get("warmup_iters"), int) and overrides["warmup_iters"] > 0:
+        environment.setdefault("AKA_CASE_WARMUP", str(overrides["warmup_iters"]))
     environment.setdefault("AKA_CASE_WARMUP", "10")
+    options = spec.get("config", {}).get("options", {})
+    if isinstance(options, dict) and isinstance(options.get("bench_iters"), int) and options["bench_iters"] > 0:
+        environment.setdefault("AKA_CASE_REPEAT", str(options["bench_iters"]))
     if legacy:
         environment.update(AKA_CASE_OPERATOR=legacy_args["operator"], AKA_CASE_M=str(legacy_args["m"]))
     result = service.command(task_id, argv=["python3", "aka_case_runner.py", *command],

@@ -132,7 +132,14 @@ class TaskRuntime:
         if operation=='artifact':return self.service.artifact(self.task_id,**args)
         if operation == "measure":
             result = self.service.measure(self.task_id, **args, _wait=True)
-            return {k: result[k] for k in ("id", "candidate_id", "revision", "scope", "state", "job_id", "assessment")}
+            reply = {k: result[k] for k in ("id", "candidate_id", "revision", "scope", "state", "job_id", "assessment")}
+            comparison = self.service.measurement_comparison(self.task_id, result)
+            if comparison is not None:
+                reply["comparison"] = comparison
+            feedback = self.service.parent_feedback(self.task_id)
+            if feedback:
+                reply["parent_feedback"] = feedback
+            return reply
         if operation == "submit-candidate":
             return self.service.submit_candidate(self.task_id, args["evaluation_id"])
         if operation == "results":

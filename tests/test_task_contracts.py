@@ -1243,6 +1243,177 @@ class Module:
         self.assertNotIn("scratch/bench_v1.py", packaged)
         self.assertNotIn("scratch/research-log.md", packaged)
 
+    def test_persistent_task_build_cache_paths(self):
+        from aka.light.execution.task import TaskExecutor
+        eval_dir = self.service.directory(self.task) / "evaluations" / "eval-1"
+        local_exec = TaskExecutor(target={"backend": "local"}, directory=eval_dir,
+                                  execution_id="eval-1", previous_job="", on_job=lambda _: None, control=lambda: "run")
+        self.assertEqual(local_exec._cache_base(), str(self.service.root / "build-cache" / self.task))
+        agate_exec = TaskExecutor(target={"backend": "agate", "gpu": "H100"}, directory=eval_dir,
+                                  execution_id="eval-1", previous_job="", on_job=lambda _: None, control=lambda: "run")
+        self.assertEqual(agate_exec._cache_base(), f"/tmp/aka-cache/{self.task}")
+        ephemeral = TaskExecutor(target={"backend": "agate", "gpu": "H100", "config": {"cache": {"build_cache": "ephemeral"}}},
+                                 directory=eval_dir, execution_id="eval-1", previous_job="", on_job=lambda _: None, control=lambda: "run")
+        self.assertEqual(ephemeral._cache_base(), ".aka-cache")
+
+    def test_atrex_bench_hardware_prompt_and_case_compat(self):
+        from aka.light.tasks.case_cli import run_case
+        from aka.light.tasks.worker import hardware_prompt
+        from aka.light.execution.remote_cache import Store as ContentStore
+        contract = self.root / "atrex-contract"
+        contract.mkdir()
+        (contract / "shapes.json").write_text(json.dumps({"0": {"init_kwargs": {}, "input_kwargs": {"n": 16}}}))
+        (contract / "input.py").write_text("def _make_inputs(n): return {'x': n}\n")
+        (contract / "reference.py").write_text("class Model:\n def forward(self, x): return x + x\n")
+        src = self.root / "atrex-src"
+        src.mkdir()
+        (src / "solution.py").write_text("class Model:\n def forward(self, x): return x * 2\n")
+        spec_path = self.root / "atrex-task.json"
+        spec_path.write_text(json.dumps({
+            "schema_version": 1, "adapter": "atrex-bench", "contract": "atrex-contract",
+            "seed": "atrex-src", "target": {"backend": "agate", "gpu": "GPU-X"},
+            "config": {"name": "vec", "entry": "solution.py", "runner_overrides": {"warmup_iters": 7}},
+            "objective": {"metrics": [{"name": "latency_geomean", "unit": "us", "direction": "minimize"}]},
+        }))
+        task_id = self.service.submit(spec_path, idempotency_key="atrex-compat", start=False)["id"]
+        # Baseline eval receipt populates hardware_prompt from result.environment.
+        eval_receipt = ExecutionReceipt("completed", {
+            "status": "succeeded",
+            "result": {
+                "passed": True,
+                "environment": {
+                    "gpu_name": "GPU-X", "gpu_arch": "sm_89", "clock_sm_max_mhz": 1500,
+                    "driver_version": "550.1", "runtime_version": "12.4", "torch_version": "2.6.0", "triton_version": "3.2.0",
+                },
+                "performance": {"per_shape_ms": {"0": 0.1}},
+            },
+        }, "ev-base")
+        with patch("aka.light.tasks.execution.execute", return_value=eval_receipt):
+            self.service.measure(task_id, role="baseline")
+        hw_text = hardware_prompt(self.service, task_id, self.service.store.task(task_id)["manifest"])
+        self.assertIn("GPU-X (sm_89)", hw_text)
+        self.assertIn("max SM 1500 MHz", hw_text)
+        self.assertIn("CUDA 12.4", hw_text)
+        self.assertIn("Triton 3.2.0", hw_text)
+        # aka case --list and --case-id work on Atrex-Bench without contract/case.json.
+        listed = run_case(self.service, task_id, list_only=True)
+        self.assertEqual(list(listed["cases"]), ["0"])
+        captured = []
+        def fake_exec(plan, *args, **kwargs):
+            captured.append(plan)
+            return ExecutionReceipt("completed", {"stdout": 'AKA_CASE_RESULT={"case":"0","latency_us":12.5,"details":{}}\n', "exit_code": 0}, "dv-case")
+        with patch("aka.light.tasks.execution.execute", side_effect=fake_exec):
+            out = run_case(self.service, task_id, case_id="0", mode="measure")
+        self.assertEqual(out["measurement"]["latency_us"], 12.5)
+        req = captured[0].request
+        self.assertIn("aka_atrex_case.py", req["argv"])
+        self.assertIn("solution.py", req["argv"])
+        self.assertEqual(req["environment"]["AKA_CASE_WARMUP"], "7")
+        files = ContentStore(self.service.root / "content-v2").files(req["files_ref"])
+        self.assertIn("aka_atrex_case.py", files)
+        self.assertIn("candidate/solution.py", files)
+
+    def test_results_and_measure_include_shape_comparison_and_parent_feedback(self):
+        from aka.light.tasks.runtime import TaskRuntime, invoke
+        self.spec["objective"] = {"metrics": [{"name": "latency_geomean", "unit": "us", "direction": "minimize"}]}
+        self.write_spec()
+        task_id = self.service.submit(self.spec_path, idempotency_key="lat-compare", start=False)["id"]
+        with self.service.store.transaction() as db:
+            base_assess = {
+                "verdict": "pass", "complete": True, "environment": "gpu-a",
+                "metrics": [
+                    {"name": "latency", "value": 100.0, "unit": "us", "context": "s0"},
+                    {"name": "latency", "value": 200.0, "unit": "us", "context": "s1"},
+                    {"name": "latency_geomean", "value": 141.421, "unit": "us", "context": ""},
+                ], "reason": "", "failure_kind": "", "details": {},
+            }
+            db.execute(
+                "INSERT INTO evaluations(id,task_id,candidate_id,revision,scope,role,state,plan,assessment,created) "
+                "VALUES('eval-base-lat',?,'src-b','rev-b','acceptance','baseline','finished','{}',?,1.0)",
+                (task_id, json.dumps(base_assess)),
+            )
+            self.service.store.emit(db, task_id, "integration_feedback", {"note": "prioritize s1"})
+        receipt = ExecutionReceipt("completed", {
+            "stdout": 'AKA_TASK_RESULT=' + json.dumps({
+                "verdict": "pass", "complete": True, "environment": "gpu-a",
+                "metrics": [
+                    {"name": "latency", "value": 50.0, "unit": "us", "context": "s0"},
+                    {"name": "latency", "value": 50.0, "unit": "us", "context": "s1"},
+                    {"name": "latency_geomean", "value": 50.0, "unit": "us", "context": ""},
+                ],
+            }) + "\n",
+        }, "ev-1")
+        with TaskRuntime(self.service, task_id) as rt, patch.dict("os.environ", rt.environment), \
+             patch("aka.light.tasks.execution.execute", return_value=receipt):
+            measured = invoke("measure", {})
+            self.assertIn("comparison", measured)
+            self.assertTrue(measured["comparison"]["is_new_best"])
+            self.assertAlmostEqual(measured["comparison"]["speedup_vs_baseline"], 2.828, places=2)
+            self.assertEqual(len(measured["comparison"]["shapes"]), 2)
+            self.assertEqual(measured["parent_feedback"][0]["note"], "prioritize s1")
+            invoke("submit-candidate", {"evaluation_id": measured["id"]})
+            summary = invoke("results", {"summary": True})
+            self.assertIn("shape_comparison", summary)
+            self.assertAlmostEqual(summary["shape_comparison"]["speedup_vs_baseline"], 2.828, places=2)
+            self.assertEqual(summary["parent_feedback"][0]["note"], "prioritize s1")
+
+    def test_atrex_case_harness_executes_pass_and_fail_cases(self):
+        import contextlib, io, types
+        from aka.light.tasks import atrex_case_harness
+        class FakeTensor:
+            def __init__(self, vals):
+                self.vals = [float(v) for v in vals]
+                self.shape = (len(self.vals),)
+                self.dtype = "fp32"
+            def detach(self): return self
+            def clone(self): return FakeTensor(self.vals)
+            def to(self, _): return self
+            def float(self): return self
+            def is_floating_point(self): return True
+            def abs(self): return FakeTensor([abs(v) for v in self.vals])
+            def __sub__(self, other): return FakeTensor([a - b for a, b in zip(self.vals, other.vals)])
+            def __truediv__(self, other): return FakeTensor([a / b for a, b in zip(self.vals, other.vals)])
+            def clamp_min(self, m): return FakeTensor([max(v, m) for v in self.vals])
+            def max(self): return SimpleNamespace(item=lambda: max(self.vals))
+            def any(self): return any(self.vals)
+            def __invert__(self): return FakeTensor([0 if v else 1 for v in self.vals])
+            def __getitem__(self, mask): return FakeTensor([v for v, m in zip(self.vals, mask.vals) if m])
+        fake_torch = types.ModuleType("torch")
+        fake_torch.float32, fake_torch.float64 = "fp32", "fp64"
+        fake_torch.nn = SimpleNamespace(Module=type("Module", (), {}))
+        fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+        fake_torch.device = lambda name: name
+        fake_torch.manual_seed = lambda s: None
+        fake_torch.no_grad = contextlib.nullcontext
+        fake_torch.is_tensor = lambda x: isinstance(x, FakeTensor)
+        fake_torch.isnan = lambda x: FakeTensor([0 for _ in x.vals])
+        fake_torch.equal = lambda a, b: a.vals == b.vals
+        fake_torch.allclose = lambda a, b, atol=1e-4, rtol=1e-4: all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a.vals, b.vals))
+        fake_torch.tensor = lambda vals: FakeTensor(vals)
+        contract = self.root / "h-contract"; contract.mkdir()
+        (contract / "shapes.json").write_text(json.dumps({"0": {"init_kwargs": {"scale": 2}, "input_kwargs": {"n": 4}}}))
+        (contract / "input.py").write_text("import torch\ndef _make_inputs(n): return {'x': torch.tensor(list(range(n)))}\n")
+        (contract / "reference.py").write_text("import torch\nclass Model:\n def __init__(self, scale): self.scale = scale\n def forward(self, x): return torch.tensor([v * self.scale for v in x.vals])\n")
+        cand = self.root / "h-cand"; cand.mkdir()
+        (cand / "solution.py").write_text("import torch\nclass Model:\n def __init__(self, scale): self.scale = scale\n def forward(self, x): return torch.tensor([v * self.scale for v in x.vals])\n")
+        with patch.dict(sys.modules, {"torch": fake_torch}), patch.dict("os.environ", {"AKA_CASE_WARMUP": "1", "AKA_CASE_REPEAT": "3"}):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = atrex_case_harness.main(["--contract", str(contract), "--candidate", str(cand), "--case-id", "0", "--entry", "solution.py"])
+            self.assertEqual(rc, 0)
+            rec = json.loads(buf.getvalue().strip().removeprefix("AKA_TASK_RESULT="))
+            self.assertEqual(rec["verdict"], "pass")
+            self.assertEqual(rec["metrics"][0]["context"], "0")
+            # Now break candidate and verify mismatch is caught cleanly.
+            (cand / "solution.py").write_text("import torch\nclass Model:\n def __init__(self, scale): self.scale = scale\n def forward(self, x): return torch.tensor([v * 99 for v in x.vals])\n")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = atrex_case_harness.main(["--contract", str(contract), "--candidate", str(cand), "--case-id", "0", "--entry", "solution.py"])
+            self.assertEqual(rc2, 0)
+            rec2 = json.loads(buf2.getvalue().strip().removeprefix("AKA_TASK_RESULT="))
+            self.assertEqual(rec2["verdict"], "fail")
+            self.assertIn("Value mismatch", rec2["reason"])
+
 
 class ExecutionRouteTests(unittest.TestCase):
     def test_rejected_declaration_is_failed_but_ambiguous_submission_is_not_replayed(self):

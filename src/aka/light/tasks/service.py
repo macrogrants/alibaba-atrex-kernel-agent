@@ -532,9 +532,13 @@ class TaskService:
                         if result.verdict != "fail" or failed.failure_kind in {"infrastructure", "unknown"}:
                             result = failed
                     if role == "baseline":
-                        from aka.hardware import extract_hardware_info
+                        from aka.hardware import extract_hardware_info, hardware_info_from_environment
                         payload_res = receipt.payload.get("result") or receipt.payload
                         hw = extract_hardware_info(payload_res.get("stdout", "")) if isinstance(payload_res, dict) else None
+                        if not hw and isinstance(payload_res, dict):
+                            env_info = payload_res.get("environment") or receipt.payload.get("environment")
+                            if isinstance(env_info, dict):
+                                hw = hardware_info_from_environment(env_info)
                         if hw and "hardware" not in result.details:
                             result = replace(result, details={**result.details, "hardware": hw})
                 policy = spec.get("config", {}).get("implementation", {})
@@ -645,7 +649,7 @@ class TaskService:
                     "objective": goal.describe(), "candidates": values, "frontier": [r["id"] for r in frontier],
                     "evaluations": evaluation_rows}
 
-        from .continuation import aggregate, latencies
+        from .continuation import aggregate, latencies, shape_column
         frontier_ids = [r["id"] for r in frontier]
         frontier_set = set(frontier_ids)
 
@@ -722,7 +726,7 @@ class TaskService:
             }
             for row in evaluation_rows[-5:]
         ]
-        return {
+        summary_payload = {
             "task_id": task_id,
             "contract_id": task["manifest"]["contract_id"],
             "objective": goal.describe(),
@@ -734,6 +738,107 @@ class TaskService:
             "unsubmitted_passing": unsubmitted,
             "recent_evaluations": recent,
         }
+        best_row = ranked[0] if ranked else None
+        if best_row is not None:
+            best_parsed = assessment(best_row["assessment"])
+            best_cases = latencies(best_parsed)
+            if best_cases:
+                base_cases = {}
+                base_gm = None
+                for row in reversed(evaluation_rows):
+                    raw = row["assessment"]
+                    if (row["role"] == "baseline" and row["scope"] == "acceptance"
+                            and row["state"] == "finished" and raw):
+                        parsed_base = assessment(raw)
+                        if parsed_base.verdict == "pass" and parsed_base.complete:
+                            base_cases = latencies(parsed_base)
+                            if base_cases:
+                                base_gm = aggregate(parsed_base, base_cases)
+                            break
+                best_gm = aggregate(best_parsed, best_cases)
+                _, labels = shape_column(self.directory(task_id) / "contract", best_cases)
+                comp = {
+                    "best_geomean_us": round(best_gm, 3),
+                    "shapes": [
+                        {
+                            "case": key,
+                            "label": labels.get(key, key),
+                            **({"baseline_us": round(base_cases[key], 3)} if key in base_cases else {}),
+                            "best_us": round(val, 3),
+                            **({"speedup": round(base_cases[key] / val, 3)} if key in base_cases and val > 0 else {}),
+                        }
+                        for key, val in best_cases.items()
+                    ],
+                }
+                if base_gm is not None and best_gm > 0:
+                    comp["baseline_geomean_us"] = round(base_gm, 3)
+                    comp["speedup_vs_baseline"] = round(base_gm / best_gm, 3)
+                summary_payload["shape_comparison"] = comp
+        feedback = self.parent_feedback(task_id)
+        if feedback:
+            summary_payload["parent_feedback"] = feedback
+        return summary_payload
+
+    def parent_feedback(self, task_id, *, limit=5):
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT seq, data FROM events WHERE task_id=? AND kind='integration_feedback' ORDER BY seq DESC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+        return [{"seq": row["seq"], **json.loads(row["data"])} for row in reversed(rows)]
+
+    def measurement_comparison(self, task_id, evaluation_record):
+        """Compact baseline/best per-shape comparison for a passing acceptance measurement."""
+        raw = evaluation_record.get("assessment")
+        if not raw or evaluation_record.get("state") != "finished":
+            return None
+        current = assessment(raw)
+        if current.verdict != "pass" or not current.complete:
+            return None
+        from .continuation import aggregate, best_candidate, latest_baseline, latencies, shape_column
+        cur_cases = latencies(current)
+        if not cur_cases:
+            return None
+        _, _, goal = self.bind(task_id)
+        with self.store.connect() as db:
+            base_row = latest_baseline(db, task_id)
+            best_row = best_candidate(db, task_id, goal)
+        cur_gm = aggregate(current, cur_cases)
+        base_cases, base_gm = {}, None
+        if base_row and base_row["assessment"]:
+            parsed_base = assessment(json.loads(base_row["assessment"]))
+            base_cases = latencies(parsed_base)
+            if base_cases:
+                base_gm = aggregate(parsed_base, base_cases)
+        best_cases, best_gm, is_new_best = {}, None, False
+        if best_row and best_row["assessment"]:
+            parsed_best = assessment(json.loads(best_row["assessment"]))
+            best_cases = latencies(parsed_best)
+            if best_cases:
+                best_gm = aggregate(parsed_best, best_cases)
+            is_new_best = best_row["id"] == evaluation_record["id"]
+        _, labels = shape_column(self.directory(task_id) / "contract", cur_cases)
+        result = {
+            "current_geomean_us": round(cur_gm, 3),
+            "is_new_best": is_new_best,
+            "shapes": [
+                {
+                    "case": key,
+                    "label": labels.get(key, key),
+                    **({"baseline_us": round(base_cases[key], 3)} if key in base_cases else {}),
+                    **({"best_us": round(best_cases[key], 3)} if key in best_cases else {}),
+                    "current_us": round(val, 3),
+                    **({"speedup_vs_baseline": round(base_cases[key] / val, 3)} if key in base_cases and val > 0 else {}),
+                }
+                for key, val in cur_cases.items()
+            ],
+        }
+        if base_gm is not None and cur_gm > 0:
+            result["baseline_geomean_us"] = round(base_gm, 3)
+            result["speedup_vs_baseline"] = round(base_gm / cur_gm, 3)
+        if best_gm is not None:
+            result["best_geomean_us"] = round(best_gm, 3)
+        return result
 
     def feedback(self, task_id, candidate_id, value):
         if candidate_id not in {r["id"] for r in self.results(task_id)["candidates"]}:
