@@ -35,7 +35,7 @@ class Adapter:
             if path.exists():
                 reference[name] = json.loads(path.read_text())
         request = {"name": reference["operator"], "reference": reference,
-                   "mode": "full", "lock_clocks": True,
+                   "mode": "full", "lock_clocks": context.config.get("lock_clocks", True),
                    "options": {"num_correctness_cases": 5, "bench_iters": 100, "shape_shards": 1,
                                **context.config.get("options", {})},
                    "runner_overrides": context.config.get("runner_overrides", {})}

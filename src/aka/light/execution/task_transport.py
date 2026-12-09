@@ -169,7 +169,7 @@ def execute(plan, target, directory, evaluation_id, previous_job, on_job, contro
         elif state != "succeeded":
             status = "failed"
         elif plan.kind == "dev":
-            result = raw.get("result", {})
+            result = raw.get("result") or {}
             command_ok = raw.get("command_ok")
             if command_ok is None:
                 command_ok = type(result.get("exit_code")) is int and result["exit_code"] == 0

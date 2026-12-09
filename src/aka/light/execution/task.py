@@ -39,7 +39,8 @@ class TaskExecutor:
                           self.execution_id, self.previous_job, self.on_job,
                           lambda: "cancel" if command.cancel_event is not None and command.cancel_event.is_set()
                           else self.control())
-        result = receipt.payload.get("result", receipt.payload)
+        raw_result = receipt.payload.get("result") if isinstance(receipt.payload, dict) else None
+        result = raw_result if isinstance(raw_result, dict) else (receipt.payload if isinstance(receipt.payload, dict) else {})
         if self.target["backend"] == "local" and receipt.status == "completed":
             from aka.light.tasks.content import relative
             artifacts = {name: {"base64": base64.b64encode((self.directory / relative(name)).read_bytes()).decode()}

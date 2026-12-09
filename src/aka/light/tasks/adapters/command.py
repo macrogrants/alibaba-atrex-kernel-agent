@@ -31,7 +31,8 @@ class Adapter:
             "environment": {"PYTHONPATH": "candidate", **context.config.get("environment", {})}})
 
     def interpret(self, context, receipt):
-        result = receipt.payload.get("result", receipt.payload)
+        raw_result = receipt.payload.get("result") if isinstance(receipt.payload, dict) else None
+        result = raw_result if isinstance(raw_result, dict) else (receipt.payload if isinstance(receipt.payload, dict) else {})
         stdout = result.get("stdout", "")
         prefix = context.config.get("result_prefix", "AKA_TASK_RESULT=")
         rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]

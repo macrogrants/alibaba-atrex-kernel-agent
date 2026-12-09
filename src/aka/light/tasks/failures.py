@@ -9,7 +9,8 @@ def execution_failure(receipt):
         error = {"message": str(error)}
     category = error.get("code", "")
     origin = error.get("failure_origin", payload.get("failure_origin", ""))
-    output = payload.get("result", payload)
+    raw_result = payload.get("result")
+    output = raw_result if isinstance(raw_result, dict) else payload
     diagnostics = {key: output[key][-8192:] for key in ("stdout", "stderr") if isinstance(output.get(key), str)}
     reason = error.get("message") or payload.get("reason") or f"Execution {receipt.status}; inspect the retained receipt"
     if receipt.status in {"unknown", "cancelled"}:
@@ -18,7 +19,7 @@ def execution_failure(receipt):
         kind = "infrastructure"
     elif category in {"code/native_build_failed", "code/compile_error", "compilation_failed"}:
         kind = "build"
-    elif category or origin or type(payload.get("result", payload).get("exit_code")) is int:
+    elif category or origin or type(output.get("exit_code")) is int:
         kind = "execution"
     else:
         kind = "unknown"

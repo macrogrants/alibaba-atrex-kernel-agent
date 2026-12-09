@@ -3,7 +3,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import shutil
 
 from .base import (
     AgentBackendAdapter,
@@ -100,6 +102,18 @@ def antigravity_conversation_id_from_stream(stdout: str) -> str:
     return ""
 
 
+def resolve_antigravity_executable(path: str | None = None) -> str | None:
+    """Return the installed Antigravity CLI executable name or path (``antigravity`` or ``agy``)."""
+    for candidate in ("antigravity", "agy"):
+        if shutil.which(candidate, path=path):
+            return candidate
+    if path is None:
+        local_agy = Path.home() / ".local" / "bin" / "agy"
+        if local_agy.is_file() and os.access(local_agy, os.X_OK):
+            return str(local_agy)
+    return None
+
+
 class AntigravityAdapter(AgentBackendAdapter):
     id = "antigravity"
     settings_variable = "ATREX_ANTIGRAVITY_SESSION_SETTINGS"
@@ -141,8 +155,9 @@ class AntigravityAdapter(AgentBackendAdapter):
         settings: str,
     ) -> list[str]:
         del session_id
+        executable = resolve_antigravity_executable() or "antigravity"
         command = [
-            "antigravity",
+            executable,
             "--output-format",
             "stream-json",
             "--dangerously-skip-permissions",

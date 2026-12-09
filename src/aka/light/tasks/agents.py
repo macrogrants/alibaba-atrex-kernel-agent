@@ -41,6 +41,11 @@ def preflight(config):
     runtime = values["runtime"]
     if not supports_same_session_resume(runtime):
         raise ValueError("Task research requires a persistent runtime: " + runtime)
-    if not shutil.which(runtime, path=environment.get("PATH", os.environ.get("PATH"))):
+    search_path = environment.get("PATH", os.environ.get("PATH"))
+    if runtime == "antigravity":
+        from aka.agent.backends.antigravity import resolve_antigravity_executable
+        if not resolve_antigravity_executable(path=search_path):
+            raise ValueError("Agent executable is unavailable: antigravity (or agy)")
+    elif not shutil.which(runtime, path=search_path):
         raise ValueError("Agent executable is unavailable: " + runtime)
     return values, environment
